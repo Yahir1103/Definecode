@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- ponytail: Exe solo para el self-check y la herramienta de decodificacion.
+       Un ensamblado Exe se referencia como libreria igual que un Library
+       (ProjectReference funciona). Cambiar a Library si algun dia estorba. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- -windows porque OpenCvSharp4.Windows y System.Drawing (libdmtx) lo son de todos modos. -->
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Ilsan.DataMatrix</AssemblyName>
+    <RootNamespace>Ilsan.DataMatrix</RootNamespace>
+    <StartupObject>Ilsan.DataMatrix.SelfCheck</StartupObject>
+  </PropertyGroup>
+
+  <!-- Inspector/ es su propio proyecto; sin esto el glob **/*.cs se lo traga. -->
+  <ItemGroup>
+    <Compile Remove="Inspector\**" />
+    <None Remove="Inspector\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="OpenCvSharp4.Windows" Version="4.13.0.20260627" />
+    <PackageReference Include="OpenCvSharp4.Extensions" Version="4.13.0.20260627" />
+    <PackageReference Include="ZXingCpp" Version="0.5.2" />
+    <PackageReference Include="DataMatrix.NetCore" Version="0.4.2" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,12 @@
+bin/
+obj/
+.vs/
+.claude/settings.local.json
+
+# Fotos de planta y recetas (llevan un recorte de la placa): pesadas (BMP de 49 MB)
+# y de producto. No van al repo, que es publico.
+*.bmp
+*.jpg
+*.jpeg
+*.receta
+image/
