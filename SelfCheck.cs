@@ -127,7 +127,7 @@ public static class SelfCheck
                     // Caja del codigo: sirve para dibujar recetas sin abrir la interfaz.
                     int x = r.Corners.Min(p => p.X), y = r.Corners.Min(p => p.Y);
                     int w = r.Corners.Max(p => p.X) - x, h = r.Corners.Max(p => p.Y) - y;
-                    Console.WriteLine($"{path} -> {r.PatternName ?? "-",-6} | {r.Format,-10} | {r.Text} | @{x},{y},{w},{h} | {r.Stage} | {r.ElapsedMs:0} ms");
+                    Console.WriteLine($"{path} -> {r.PatternName ?? "-",-6} | {r.Format,-10} | {r.Text} | @{x},{y},{w},{h} | {r.Stage} | nota {r.Grade} ({r.Contrast:P0}) | {r.ElapsedMs:0} ms");
                 }
             }
             catch (Exception ex)
@@ -598,7 +598,8 @@ public static class SelfCheck
             });
             var results = guessed.Read(photo);
             Assert(results.Count == 1 && results[0].Text == text, $"dedujo '{string.Join(" | ", results.Select(r => r.Text))}'");
-            Assert(results[0].PatternName == "TRAZA" && results[0].Stage.StartsWith("zona 1 · formato"), $"{results[0].PatternName} / {results[0].Stage}");
+            Assert(results[0].PatternName == "TRAZA" && results[0].Stage.StartsWith("zona 1 · formato") && results[0].Grade == 'F',
+                $"{results[0].PatternName} / {results[0].Stage} / nota {results[0].Grade}");
 
             // Aprendido "zona 1 · formato": es lo PRIMERO que se prueba, no lo ultimo tras toda la escalera.
             string key = Learning.Rank(results).Single();
@@ -621,6 +622,45 @@ public static class SelfCheck
             });
             Assert(wrong.Read(photo).Count == 0, "con el formato equivocado invento un codigo");
             LastStage = $"{results[0].Stage}, {guessed.LastMs:0} ms";
+        });
+
+        // El orden lo pone el usuario en el Inspector: la escalera lo sigue tal cual.
+        Check("17. lo aprendido se prueba en el orden de la lista, formato incluido", () =>
+        {
+            using var clean = Encode(Serial);
+            string FirstStep(ReaderOptions options)
+            {
+                using var reader = new DataMatrixReader(options);
+                return reader.Trace(clean).First().Label;
+            }
+            string a = FirstStep(new ReaderOptions { Learned = new[] { "contraste", "gris" } });
+            string b = FirstStep(new ReaderOptions { Learned = new[] { "gris", "contraste" } });
+            Assert(a == "aprendido · contraste" && b == "aprendido · gris", $"{a} / {b}");
+
+            Rect[] zone = { new(0, 0, clean.Width, clean.Height) };
+            string[] format = { "I{fecha}-{####}-{####};MAIN;EBR80757432;1;" };
+            string after = FirstStep(new ReaderOptions { Rois = zone, Formats = format, Learned = new[] { "gris", "zona 1 · formato" } });
+            string before = FirstStep(new ReaderOptions { Rois = zone, Formats = format, Learned = new[] { "zona 1 · formato", "gris" } });
+            Assert(after == "aprendido · zona 1 · gris" && before.StartsWith("aprendido · zona 1 · formato"), $"{after} / {before}");
+            LastStage = $"{a}, {b}";
+        });
+
+        // La nota mide el simbolo, no el camino: con lo aprendido lee "contraste" y sigue siendo A.
+        Check("18. nota de calidad: limpio A aunque lo aprendido lea con otro filtro, poco contraste D", () =>
+        {
+            using var clean = Encode(Serial);
+            using var plain = new DataMatrixReader();
+            var a = plain.Read(clean).Single();
+            using var learned = new DataMatrixReader(new ReaderOptions { Learned = new[] { "contraste" } });
+            var b = learned.Read(clean).Single();
+            Assert(a.Grade == 'A' && a.Contrast > 0.9 && b.Stage == "contraste" && b.Grade == 'A',
+                $"limpio {a.Grade} ({a.Contrast:P0}), aprendido {b.Stage} -> {b.Grade}");
+
+            using var faded = new Mat();
+            clean.ConvertTo(faded, -1, 0.3, 110);   // gris 110..186: ~30 % de contraste
+            var c = ReadOne(faded);
+            Assert(c.Grade == 'D' && c.Contrast is > 0.2 and < 0.4, $"desvaido {c.Grade} ({c.Contrast:P0}) via {c.Stage}");
+            LastStage = $"limpio A ({a.Contrast:P0}), desvaido {c.Grade} ({c.Contrast:P0})";
         });
 
         Console.WriteLine(failed == 0 ? "Todo OK" : $"{failed} fallo(s)");

@@ -143,7 +143,9 @@ public class MainForm : Form
             learn.Menu, forget.Menu, new ToolStripSeparator(),
             import.Menu, Item("Abrir carpeta de modelos", () => OpenInExplorer(_settings.ModelsFolder))));
         menu.Items.Add(MenuOf("Ver", Item("Reiniciar zoom", ResetView, Keys.Control | Keys.D0), _showLadderMenu,
-            new ToolStripSeparator(), Item("Abrir carpeta de registros", () => OpenInExplorer(_settings.LogFolder))));
+            new ToolStripSeparator(), Item("Tasa de lectura…", ShowRates),
+            Item("Abrir carpeta de registros", () => OpenInExplorer(_settings.LogFolder)),
+            Item("Abrir carpeta de fotos no OK", () => OpenInExplorer(_settings.FailedFolder))));
         menu.Items.Add(MenuOf("Herramientas", settings.Menu));
         menu.Items.Add(MenuOf("Ayuda", Item("Cómo se usa", ShowHelp, Keys.F1)));
         MainMenuStrip = menu;
@@ -184,6 +186,7 @@ public class MainForm : Form
         _files.Dock = DockStyle.Fill;
         _files.Columns.Add("Archivo", 220);
         _files.Columns.Add("Resultado", 80);
+        _files.Columns.Add("Nota", 50);
         _files.Columns.Add("Códigos", 220);
         _files.Columns.Add("ms", 55, HorizontalAlignment.Right);
         _files.SelectedIndexChanged += (_, _) => ShowSelected();
@@ -360,7 +363,9 @@ public class MainForm : Form
         "     Se deduce el texto que encaja con la foto; si ninguno destaca, no inventa.\n\n" +
         "Vista: rueda = zoom · arrastrar o botón derecho = mover · doble clic = reiniciar.\n" +
         "Esc = detener, o cancelar el marcado.\n\n" +
-        "Resultado: OK = todos los códigos esperados · PARCIAL = algunos · NG = ninguno.",
+        "Resultado: OK = todos los códigos esperados · PARCIAL = algunos · NG = ninguno.\n" +
+        "Nota de cada código (A mejor … F): la peor entre su contraste y lo que costó leerlo;\n" +
+        "F = la TRAZA ya no se lee y se dedujo por formato. Ver › Tasa de lectura la sigue por día.",
         "Cómo se usa", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
     private void OpenInExplorer(string folder)
@@ -401,6 +406,8 @@ public class MainForm : Form
         };
         var tabs = new TabControl { Dock = DockStyle.Fill };
         tabs.TabPages.Add(SettingsPage($"Modelo: {_modelName ?? "sin modelo"}", model));
+        var (orderPage, order) = LadderOrderPage(model.Learned, _modelName is null ? null : ModelStore.History(_settings.ModelsFolder, _modelName));
+        tabs.TabPages.Add(orderPage);
         tabs.TabPages.Add(SettingsPage("General", app));
         var ok = new Button { Text = "Aceptar", DialogResult = DialogResult.OK, AutoSize = true };
         var cancel = new Button { Text = "Cancelar", DialogResult = DialogResult.Cancel, AutoSize = true };
@@ -409,7 +416,7 @@ public class MainForm : Form
         var hint = new Label
         {
             Dock = DockStyle.Bottom, AutoSize = false, Height = 36, Padding = new Padding(8, 4, 8, 0),
-            Text = "Lo de \"Modelo\" se guarda con el modelo (Ctrl+S). Lo de \"General\" vale para todos y se guarda solo.",
+            Text = "Lo de \"Modelo\" y el orden de la escalera se guardan con el modelo (Ctrl+S). Lo de \"General\" vale para todos y se guarda solo.",
         };
         dialog.Controls.Add(tabs);
         dialog.Controls.Add(hint);
@@ -428,6 +435,7 @@ public class MainForm : Form
         if (dialog.ShowDialog(this) != DialogResult.OK)
             return;
 
+        model.Learned = order();
         if (JsonSerializer.Serialize(model, AppSettings.Json) != JsonSerializer.Serialize(_model, AppSettings.Json))
         {
             _model = model;
@@ -441,6 +449,125 @@ public class MainForm : Form
         if (modelsMoved)
             ReloadModels(_modelName);
         RefreshUi();
+    }
+
+    /// <summary>
+    /// La escalera a mano: lo marcado se prueba primero, de arriba abajo, y lo demas
+    /// sigue en su orden de siempre si eso no lee. Al lado, cuanto leyo cada uno.
+    /// </summary>
+    /// <param name="history">null = modelo sin guardar, sin historial.</param>
+    /// <returns>La pestaña y como sacar de ella la lista nueva de <see cref="ModelConfig.Learned"/>.</returns>
+    private static (TabPage Page, Func<List<string>> Order) LadderOrderPage(List<string> learned, Dictionary<string, int>? history)
+    {
+        var page = new TabPage("Orden de la escalera");
+        var list = new ListView
+        {
+            Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true, FullRowSelect = true,
+            HideSelection = false, MultiSelect = false,
+        };
+        list.Columns.Add("Filtro", 330);
+        list.Columns.Add("Lecturas", 80, HorizontalAlignment.Right);
+        list.Columns.Add("%", 60, HorizontalAlignment.Right);
+        int total = history?.Values.Sum() ?? 0;
+        ListViewItem Row(string key, bool on)
+        {
+            int n = history?.GetValueOrDefault(key) ?? 0;
+            return new ListViewItem(new[] { key, history is null ? "—" : n.ToString(), total == 0 ? "—" : $"{100.0 * n / total:0}" })
+                { Checked = on, Tag = n };
+        }
+        foreach (string key in learned)
+            list.Items.Add(Row(key, true));
+        foreach (var (key, _) in (history ?? new()).Where(h => !learned.Contains(h.Key)).OrderByDescending(h => h.Value))
+            list.Items.Add(Row(key, false));
+
+        void Move(int delta)
+        {
+            if (list.SelectedItems.Count == 0)
+                return;
+            var item = list.SelectedItems[0];
+            int to = item.Index + delta;
+            if (to < 0 || to >= list.Items.Count)
+                return;
+            bool on = item.Checked;
+            list.Items.Remove(item);
+            list.Items.Insert(to, item);
+            item.Checked = on;
+            item.Selected = item.Focused = true;
+            item.EnsureVisible();
+            list.Focus();
+        }
+        void ByReads()
+        {
+            var items = list.Items.Cast<ListViewItem>().OrderByDescending(i => (int)i.Tag!).ToList();
+            var on = items.Select(i => i.Checked).ToList();
+            list.Items.Clear();
+            for (int k = 0; k < items.Count; k++)
+            {
+                list.Items.Add(items[k]);
+                items[k].Checked = on[k];
+            }
+        }
+        Button Push(string text, Action action)
+        {
+            var button = new Button { Text = text, AutoSize = true };
+            button.Click += (_, _) => action();
+            return button;
+        }
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(4) };
+        buttons.Controls.AddRange(new Control[] { Push("▲ Subir", () => Move(-1)), Push("▼ Bajar", () => Move(1)), Push("Ordenar por lecturas", ByReads) });
+        var help = new Label
+        {
+            Dock = DockStyle.Top, AutoSize = false, Height = 92, Padding = new Padding(6, 6, 6, 0),
+            Text = "Lo marcado se prueba primero, de arriba abajo; si nada de eso lee, sigue el resto de la escalera en su orden de siempre. "
+                 + "Lecturas = cuántas veces leyó cada filtro con este modelo (inspecciones y Aprender).\n"
+                 + "Los \"localizado · …\" se prueban después de los filtros de la zona, en cada símbolo pequeño que se encuentre. "
+                 + "\"zona N · formato\" va antes o después de los filtros según dónde esté en la lista."
+                 + (history is null ? "\nGuarda el modelo para que lleve su historial de lecturas." : ""),
+        };
+        page.Controls.Add(list);
+        page.Controls.Add(help);
+        page.Controls.Add(buttons);
+        return (page, () => list.Items.Cast<ListViewItem>().Where(i => i.Checked).Select(i => i.Text).ToList());
+    }
+
+    /// <summary>Ver › Tasa de lectura: por dia y modelo, de todos los CSV del registro.</summary>
+    private void ShowRates()
+    {
+        List<ReadLog.Rate> rates;
+        try { rates = ReadLog.Rates(_settings.LogFolder); }
+        catch (Exception ex)
+        {
+            _status.Text = $"No se pudo leer el registro: {ex.Message}";
+            return;
+        }
+
+        var list = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true };
+        list.Columns.Add("Día", 90);
+        list.Columns.Add("Modelo", 170);
+        foreach (string column in new[] { "Fotos", "OK %", "OK", "PARCIAL", "NG" }.Concat(ReadLog.GradeLetters.Select(c => c.ToString())))
+            list.Columns.Add(column, column.Length > 1 ? 64 : 40, HorizontalAlignment.Right);
+        foreach (var r in rates)
+            list.Items.Add(new ListViewItem(new[]
+            {
+                r.Day, r.Model.Length > 0 ? r.Model : "sin modelo", r.Photos.ToString(), $"{100.0 * r.Ok / r.Photos:0}",
+                r.Ok.ToString(), r.Partial.ToString(), r.Ng.ToString(),
+            }.Concat(r.Grades.Select(n => n.ToString())).ToArray()));
+
+        using var dialog = new Form
+        {
+            Text = "Tasa de lectura", Size = new Size(900, 480), StartPosition = FormStartPosition.CenterParent,
+            ShowInTaskbar = false, MinimizeBox = false,
+        };
+        dialog.Controls.Add(list);
+        dialog.Controls.Add(new Label
+        {
+            Dock = DockStyle.Top, AutoSize = false, Height = 52, Padding = new Padding(8, 6, 8, 0),
+            Text = rates.Count == 0 ? $"Aún no hay lecturas en {_settings.LogFolder}."
+                : "Cada inspección del registro (foto o carpeta) cuenta una vez. A … F = cuántos códigos sacaron esa nota "
+                  + "(F = TRAZA deducida por formato). Si un modelo baja de OK % o sus notas se corren hacia C, D y F, "
+                  + "algo se está degradando: impresión, luz o cámara.",
+        });
+        dialog.ShowDialog(this);
     }
 
     private static TabPage SettingsPage(string title, object target)
@@ -770,7 +897,7 @@ public class MainForm : Form
         _runs.Clear();
         foreach (string path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            var item = new ListViewItem(new[] { Path.GetFileName(path), "", "", "" }) { Tag = path, ToolTipText = path };
+            var item = new ListViewItem(new[] { Path.GetFileName(path), "", "", "", "" }) { Tag = path, ToolTipText = path };
             _rows[path] = item;
             _files.Items.Add(item);
         }
@@ -875,24 +1002,30 @@ public class MainForm : Form
         return model.OnlyZones ? new[] { new Rect(0, 0, 1, 1) } : null;
     }
 
-    /// <summary>Lee una foto y la anota en el registro. Corre fuera del hilo de UI.</summary>
+    /// <summary>
+    /// Lee una foto y la anota: registro, historial del modelo y copia si no salio OK.
+    /// Corre fuera del hilo de UI; <paramref name="settings"/> no se toca, solo se reemplaza.
+    /// </summary>
     private static (Run Run, string? LogError) Execute(Mat image, ReaderOptions options, string note,
-        string? model, string path, string? logFolder, string mode)
+        string? model, string path, string mode, AppSettings settings)
     {
         using var reader = new DataMatrixReader(options);
         var watch = Stopwatch.StartNew();
         var results = reader.Read(image);
         var run = new Run(results, reader.LastStage, watch.ElapsedMilliseconds, note, options.MaxCodes);
-        if (logFolder is null)
-            return (run, null);
         try
         {
-            ReadLog.Append(logFolder, model, path, results, options.MaxCodes, reader.LastStage, run.Ms, mode);
+            if (model is not null)
+                ModelStore.AddHistory(settings.ModelsFolder, model, results.Select(r => Learning.KeyOf(r.Stage)));
+            if (settings.LogEnabled)
+                ReadLog.Append(settings.LogFolder, model, path, results, options.MaxCodes, reader.LastStage, run.Ms, mode);
+            if (settings.SaveFailed && run.Verdict != "OK")
+                ReadLog.KeepFailed(settings.FailedFolder, path, run.Verdict);
             return (run, null);
         }
         catch (Exception ex)
         {
-            return (run, $"No se pudo escribir el registro en {logFolder}: {ex.Message}");
+            return (run, $"No se pudo escribir el registro, el historial o la copia de la foto: {ex.Message}");
         }
     }
 
@@ -912,12 +1045,13 @@ public class MainForm : Form
         var image = _currentImage.Clone();   // la seleccion puede cambiar mientras se lee
         var options = ReaderFor(_model, ZoneRois(image, out string note));
         string? model = _modelName;
+        var settings = _settings;
         string? log = LogTarget();
         SetVerdict(null, busy: true);
         _status.Text = $"Inspeccionando {Path.GetFileName(path)}…";
         try
         {
-            var (run, logError) = await Task.Run(() => Execute(image, options, note, model, path, log, "foto"));
+            var (run, logError) = await Task.Run(() => Execute(image, options, note, model, path, "foto", settings));
             if (ticket != _ticket)
                 return;
             Record(path, run);
@@ -955,10 +1089,11 @@ public class MainForm : Form
     private static void PaintRow(ListViewItem row, Run? run)
     {
         row.SubItems[1].Text = run?.Verdict ?? "";
-        row.SubItems[2].Text = run is null ? ""
+        row.SubItems[2].Text = run is null ? "" : string.Join(" ", run.Results.Select(r => r.Grade));
+        row.SubItems[3].Text = run is null ? ""
             : run.Results.Count > 0 ? string.Join(" | ", run.Results.Select(r => r.Text))
             : run.Stage.StartsWith("ERROR") ? run.Stage : "—";
-        row.SubItems[3].Text = run?.Ms.ToString() ?? "";
+        row.SubItems[4].Text = run?.Ms.ToString() ?? "";
         row.BackColor = run?.Verdict switch
         {
             "OK" => Color.FromArgb(225, 245, 225),
@@ -1020,6 +1155,7 @@ public class MainForm : Form
             {
                 lines.Add($"[{r.PatternName ?? "sin formato"}]  {r.Text}");
                 lines.Add($"      {r.Format} · vía {r.Stage}{(r.Trimmed ? " · RECORTADO" : "")}");
+                lines.Add($"      nota {r.Grade}" + (double.IsNaN(r.Contrast) ? "" : $" · contraste {r.Contrast:P0}"));
             }
             lines.Add("");
             lines.Add($"Variante ganadora: {run.Stage} · {run.Ms} ms");
@@ -1053,7 +1189,7 @@ public class MainForm : Form
                 Cv2.Line(canvas, r.Corners[i], r.Corners[(i + 1) % r.Corners.Length], Scalar.LimeGreen, 3);
 
             var top = new Point(r.Corners.Min(p => p.X), r.Corners.Min(p => p.Y) - 10);
-            Cv2.PutText(canvas, r.Text, top, HersheyFonts.HersheySimplex, 0.8, Scalar.LimeGreen, 2);
+            Cv2.PutText(canvas, $"[{r.Grade}] {r.Text}", top, HersheyFonts.HersheySimplex, 0.8, Scalar.LimeGreen, 2);
         }
         return BitmapConverter.ToBitmap(canvas);
     }
@@ -1070,6 +1206,7 @@ public class MainForm : Form
         var model = AppSettings.Clone(_model);
         var zones = _zonesOn ? _fiducial : null;   // no se puede cambiar mientras dura (RefreshUi)
         string? modelName = _modelName;
+        var settings = _settings;
         string? log = LogTarget();
 
         _scan = new CancellationTokenSource();
@@ -1101,7 +1238,7 @@ public class MainForm : Form
                         // Sin lock: Locate solo lee la plantilla, y mientras dura el
                         // escaneo no se puede cambiar ni liberar el modelo.
                         var rois = zones is null ? null : Zones(zones, model, image, out note);
-                        var (result, error) = Execute(image, ReaderFor(model, rois), note, modelName, path, log, "carpeta");
+                        var (result, error) = Execute(image, ReaderFor(model, rois), note, modelName, path, "carpeta", settings);
                         run = result;
                         logError ??= error;
                     }
@@ -1221,6 +1358,11 @@ public class MainForm : Form
         {
             _status.Text = error is null ? "Aprendizaje detenido." : $"No se pudo aprender: {error}";
             return;
+        }
+        if (_modelName is not null)
+        {
+            try { ModelStore.AddHistory(_settings.ModelsFolder, _modelName, report.Wins.SelectMany(w => Enumerable.Repeat(w.Key, w.Wins))); }
+            catch (Exception) { }   // ponytail: el historial es informativo, no frena el aprendizaje
         }
         OfferLearned(report, model.MaxCodes);
     }

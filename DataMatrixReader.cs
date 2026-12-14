@@ -20,7 +20,14 @@ public sealed record CodeResult(
     Point[] Corners,
     string Stage,
     double ElapsedMs,
-    bool Trimmed = false);
+    bool Trimmed = false)
+{
+    /// <summary>Nota de A a D, o F (ver <see cref="Quality"/>). '-' si no se califico.</summary>
+    public char Grade { get; init; } = '-';
+
+    /// <summary>Contraste del simbolo en la foto, 0 a 1 (NaN si no se pudo medir).</summary>
+    public double Contrast { get; init; } = double.NaN;
+}
 
 public sealed class ReaderOptions
 {
@@ -189,23 +196,31 @@ public sealed class DataMatrixReader : IDisposable
                 // el unico tope es MaxCodes.
                 int before = found.Count;
                 int stopAt = zoned ? Math.Min(found.Count + 1, maxCodes) : maxCodes;
-                // Zona que se aprendio a leer por formato: eso primero, es lo que la lee.
-                if (pass == true && FormatFirst(i) && FormatIn(image, i, areas[i], found) is { } learned)
+                // Zona que se lee por formato (aprendido o puesto a mano): antes o
+                // despues de sus filtros segun donde este en la lista.
+                bool format = pass == true && FormatLearned(i);
+                if (format && FormatBeforeFilters(i) && FormatIn(image, i, areas[i], found) is { } first)
                 {
                     done[i] = true;
                     if (stage == NoHits)
-                        stage = learned.Stage;
+                        stage = first.Stage;
                     continue;
                 }
                 ReadIn(image, areas[i], found, stopAt, ref stage, pass);
                 done[i] = zoned && found.Count > before;
+                if (format && !done[i] && !FormatBeforeFilters(i) && FormatIn(image, i, areas[i], found) is { } after)
+                {
+                    done[i] = true;
+                    if (stage == NoHits)
+                        stage = after.Stage;
+                }
             }
         }
 
         // Ultimo recurso por zona, antes de rascar la foto entera: deducir por formato.
         for (int i = 0; zoned && _formats.Count > 0 && i < areas.Count && found.Count < maxCodes; i++)
         {
-            if (!done[i] && !FormatFirst(i) && FormatIn(image, i, areas[i], found) is { } hit && stage == NoHits)
+            if (!done[i] && !FormatLearned(i) && FormatIn(image, i, areas[i], found) is { } hit && stage == NoHits)
                 stage = hit.Stage;
         }
 
@@ -220,12 +235,57 @@ public sealed class DataMatrixReader : IDisposable
                 stage += " (fuera de las zonas)";
         }
 
+        var graded = found.Values.Select(r => Graded(image, r)).ToList();
         LastMs = watch.Elapsed.TotalMilliseconds;
         LastStage = stage;
         if (found.Count > 0)
             Hits++;
 
-        return found.Values.Select(r => r with { ElapsedMs = LastMs }).ToList();
+        return graded.Select(r => r with { ElapsedMs = LastMs }).ToList();
+    }
+
+    private CodeResult Graded(Mat image, CodeResult result)
+    {
+        // libdmtx marca la zona entera, no el simbolo: su contraste no diria nada.
+        double contrast = result.Stage == LibDmtx ? double.NaN : Quality.Contrast(image, result.Corners);
+        char reading = result.Stage.Contains(" · " + FormatStage) ? 'F'
+            : result.Stage == "gris" ? 'A'
+            : Probe(image, result);
+        return result with { Contrast = contrast, Grade = Quality.Worst(reading, Quality.OfContrast(contrast)) };
+    }
+
+    /// <summary>
+    /// Que tan facil se lee el simbolo, sin importar el orden de la escalera (con lo
+    /// aprendido puede leer primero "contraste" algo que en gris ya salia): se vuelve
+    /// a probar solo, recortado con su zona de silencio, con lo de resolucion nativa.
+    /// </summary>
+    /// <returns>A si sale en gris, B con contraste o enfoque, C si necesita mas.</returns>
+    private char Probe(Mat image, CodeResult result)
+    {
+        var box = Cv2.BoundingRect(result.Corners);
+        int pad = Math.Max(box.Width, box.Height) / 3;
+        box = new Rect(box.X - pad, box.Y - pad, box.Width + 2 * pad, box.Height + 2 * pad)
+            .Intersect(new Rect(0, 0, image.Width, image.Height));
+        if (box.Width < 8 || box.Height < 8)
+            return 'C';
+
+        using var crop = new Mat(image, box);
+        using var gray = new Mat();
+        if (crop.Channels() == 1)
+            crop.CopyTo(gray);
+        else
+            Cv2.CvtColor(crop, gray, ColorConversionCodes.BGR2GRAY);
+        var probe = new Dictionary<string, CodeResult>();
+        // Balanced da gris, contraste y unsharp a resolucion nativa antes de lo pesado.
+        foreach (var variant in Restoration.Variants(gray, Effort.Balanced).Take(3))
+        {
+            Collect(variant, box, probe, Binarizer.LocalAverage, 2);
+            Collect(variant, box, probe, Binarizer.GlobalHistogram, 2);
+            if (probe.ContainsKey(result.Text))
+                return variant.Label == "gris" ? 'A' : 'B';
+            probe.Clear();
+        }
+        return 'C';
     }
 
     /// <summary>
@@ -258,10 +318,8 @@ public sealed class DataMatrixReader : IDisposable
             });
         }
 
-        foreach (var variant in Restoration.Variants(gray, _options.Effort))
+        foreach (var variant in Ordered(Restoration.Variants(gray, _options.Effort), pass, ""))
         {
-            if (!Allowed(Learning.KeyOf(variant.Label), pass))
-                continue;
             Collect(variant, rect, found, Binarizer.LocalAverage, maxCodes);
             if (variant.TryGlobal)
                 Collect(variant, rect, found, Binarizer.GlobalHistogram, maxCodes);
@@ -290,10 +348,8 @@ public sealed class DataMatrixReader : IDisposable
                 using var candidate = new Mat(gray, box);
 
                 int before = found.Count;
-                foreach (var variant in Restoration.Variants(candidate, Effort.Thorough))
+                foreach (var variant in Ordered(Restoration.Variants(candidate, Effort.Thorough), pass, Located))
                 {
-                    if (!Allowed(Learning.KeyOf(Located + variant.Label), pass))
-                        continue;
                     Collect(variant, candidateRoi, found, Binarizer.LocalAverage, maxCodes, Located);
                     if (variant.TryGlobal)
                         Collect(variant, candidateRoi, found, Binarizer.GlobalHistogram, maxCodes, Located);
@@ -345,7 +401,7 @@ public sealed class DataMatrixReader : IDisposable
     /// <summary>
     /// Deduce el codigo de la zona por formato. El Stage lleva el margen, "zona 2 ·
     /// formato (2.4×)": es una deduccion, y quien la vea tiene que saber cuanto
-    /// destaco. Y lleva la zona: se aprende por zona (ver <see cref="FormatFirst"/>).
+    /// destaco. Y lleva la zona: se aprende por zona (ver <see cref="FormatLearned"/>).
     /// </summary>
     private CodeResult? FormatIn(Mat image, int index, Rect zone, Dictionary<string, CodeResult> found, List<(string Label, Mat Image)>? pictures = null)
     {
@@ -364,7 +420,53 @@ public sealed class DataMatrixReader : IDisposable
     /// aprendido, no despues de toda la escalera. Por zona y no en general: en la
     /// zona del SERIAL un intento por formato fallido serian ~2.5 s tirados.
     /// </summary>
-    private bool FormatFirst(int zone) => _formats.Count > 0 && _options.Rois.Count > 0 && _options.Learned.Contains(FormatKey(zone));
+    private bool FormatLearned(int zone) => _formats.Count > 0 && _options.Rois.Count > 0 && _options.Learned.Contains(FormatKey(zone));
+
+    /// <summary>Por encima de todos los filtros en la lista (solo otros formatos delante): va antes que ellos.</summary>
+    private bool FormatBeforeFilters(int zone) =>
+        _options.Learned.TakeWhile(k => k != FormatKey(zone)).All(k => k.EndsWith(" · " + FormatStage));
+
+    private static bool IsZoneFilter(string key) => !key.StartsWith(Located) && key != LibDmtx && !key.EndsWith(" · " + FormatStage);
+
+    /// <summary>
+    /// Las variantes de una pasada. En la de lo aprendido, en el orden de
+    /// <see cref="ReaderOptions.Learned"/>: la primera de la lista se prueba en cuanto
+    /// sale de la escalera (lo normal es que lea, y ya no se calcula mas); las demas se
+    /// copian y se prueban al final, por orden. En las otras pasadas, la escalera tal cual.
+    /// </summary>
+    /// <param name="prefix"><see cref="Located"/> para las del rescate, "" para las de la zona.</param>
+    private IEnumerable<Variant> Ordered(IEnumerable<Variant> ladder, bool? pass, string prefix)
+    {
+        if (pass != true)
+        {
+            foreach (var variant in ladder)
+                if (Allowed(Learning.KeyOf(prefix + variant.Label), pass))
+                    yield return variant;
+            yield break;
+        }
+        var keys = _options.Learned.Where(k => prefix.Length > 0 ? k.StartsWith(prefix) : IsZoneFilter(k)).ToList();
+        if (keys.Count == 0)
+            yield break;
+        var later = new List<(int Rank, Variant Copy)>();
+        try
+        {
+            foreach (var variant in ladder)
+            {
+                int rank = keys.IndexOf(Learning.KeyOf(prefix + variant.Label));
+                if (rank == 0)
+                    yield return variant;
+                else if (rank > 0)
+                    later.Add((rank, variant with { Image = variant.Image.Clone() }));
+            }
+            foreach (var (_, copy) in later.OrderBy(l => l.Rank))
+                yield return copy;
+        }
+        finally
+        {
+            foreach (var (_, copy) in later)
+                copy.Image.Dispose();
+        }
+    }
 
     private const string LibDmtx = "libdmtx";
     /// <summary>Prefijo del Stage de lo que saco el rescate, para aprenderlo aparte.</summary>
@@ -426,7 +528,8 @@ public sealed class DataMatrixReader : IDisposable
                 // Mismo tope por zona que en Read: una zona, un codigo.
                 int before = found.Count;
                 int stopAt = zoned ? Math.Min(found.Count + 1, maxCodes) : maxCodes;
-                if (pass == true && FormatFirst(i))
+                bool format = pass == true && FormatLearned(i);
+                if (format && FormatBeforeFilters(i))
                 {
                     foreach (var step in TraceFormat(image, i, areas[i], found, "aprendido · "))
                         yield return step;
@@ -438,6 +541,12 @@ public sealed class DataMatrixReader : IDisposable
                         yield return step;
                     done[i] = zoned && found.Count > before;
                 }
+                if (format && !done[i] && !FormatBeforeFilters(i))
+                {
+                    foreach (var step in TraceFormat(image, i, areas[i], found, "aprendido · "))
+                        yield return step;
+                    done[i] = found.Count > before;
+                }
                 if (found.Count >= maxCodes)
                     yield break;
             }
@@ -446,7 +555,7 @@ public sealed class DataMatrixReader : IDisposable
         // Misma lectura por formato que Read, un paso por zona vacia.
         for (int i = 0; zoned && _formats.Count > 0 && i < areas.Count && found.Count < maxCodes; i++)
         {
-            if (done[i] || FormatFirst(i))
+            if (done[i] || FormatLearned(i))
                 continue;
             foreach (var step in TraceFormat(image, i, areas[i], found, ""))
                 yield return step;
@@ -501,10 +610,8 @@ public sealed class DataMatrixReader : IDisposable
             Cv2.CvtColor(crop, gray, ColorConversionCodes.BGR2GRAY);
 
         int before = found.Count;
-        foreach (var variant in Restoration.Variants(gray, _options.Effort))
+        foreach (var variant in Ordered(Restoration.Variants(gray, _options.Effort), pass, ""))
         {
-            if (!Allowed(Learning.KeyOf(variant.Label), pass))
-                continue;
             yield return Step(variant, prefix + variant.Label, rect, found, stopAt);
             if (found.Count >= stopAt)
                 yield break;
@@ -527,10 +634,8 @@ public sealed class DataMatrixReader : IDisposable
                 using var candidate = new Mat(gray, box);
 
                 int hadBefore = found.Count;
-                foreach (var variant in Restoration.Variants(candidate, Effort.Thorough))
+                foreach (var variant in Ordered(Restoration.Variants(candidate, Effort.Thorough), pass, Located))
                 {
-                    if (!Allowed(Learning.KeyOf(Located + variant.Label), pass))
-                        continue;
                     yield return Step(variant, $"{prefix}cand {index} ({box.Width}x{box.Height}): {variant.Label}", candidateRoi, found, stopAt);
                     if (found.Count > hadBefore)
                         break;   // este candidato ya dio; pasar al siguiente
@@ -572,8 +677,7 @@ public sealed class DataMatrixReader : IDisposable
         {
             _reader.Binarizer = binarizer;
             var image = variant.Image;
-            var view = new ImageView(image.Data, image.Width, image.Height, ImageFormat.Lum, (int)image.Step(), 1);
-            barcodes = _reader.From(view);
+            barcodes = Decode(image);
             GC.KeepAlive(image);
         }
         catch (Exception)
@@ -678,6 +782,16 @@ public sealed class DataMatrixReader : IDisposable
 
         payload = hit.Payload;
         return true;
+    }
+
+    private Barcode[] Decode(Mat image)
+    {
+        var view = new ImageView(image.Data, image.Width, image.Height, ImageFormat.Lum, (int)image.Step(), 1);
+        var barcodes = _reader.From(view);
+        // Sin esto el GC podia finalizar la vista a mitad de From: el texto salia bien
+        // pero las esquinas multiplicadas por ~10^5 (BMP 4K leidos tras unas JPG).
+        GC.KeepAlive(view);
+        return barcodes;
     }
 
     private static Point[] MapCorners(Position position, double scale, Rect roi)

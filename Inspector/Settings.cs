@@ -49,7 +49,7 @@ public sealed class ModelConfig
         .Select(f => DataFormat.TryParse(f, out string error) ? null : $"{f}\n{error}")
         .FirstOrDefault(e => e is not null);
 
-    /// <summary>Lo que aprendio "Aprender": se prueba primero. Se ve en la barra de estado; no se edita a mano.</summary>
+    /// <summary>Lo que se prueba primero, en este orden: lo pone "Aprender" y se ordena a mano en Configuracion › Orden de la escalera.</summary>
     [Browsable(false)]
     public List<string> Learned { get; set; } = new();
 }
@@ -83,6 +83,14 @@ public sealed class AppSettings
     [Category("Registro"), DisplayName("Carpeta de registros")]
     [Editor(typeof(FolderNameEditor), typeof(UITypeEditor))]
     public string LogFolder { get; set; } = Path.Combine(Home, "Registros");
+
+    [Category("Registro"), DisplayName("Guardar fotos que no son OK")]
+    [Description("Copia cada foto NG o PARCIAL a la carpeta de abajo, una subcarpeta por dia, con el resultado delante del nombre. Sirven para revisarlas o para Aprender con ellas. Ojo: un BMP 4K ocupa ~25 MB.")]
+    public bool SaveFailed { get; set; } = true;
+
+    [Category("Registro"), DisplayName("Carpeta de fotos no OK")]
+    [Editor(typeof(FolderNameEditor), typeof(UITypeEditor))]
+    public string FailedFolder { get; set; } = Path.Combine(Home, "No OK");
 
     [Category("Escalera"), DisplayName("Mostrar escalera al inspeccionar")]
     [Description("Enseña cada variante que prueba el lector. Apagada, inspeccionar una foto es mas rapido.")]
@@ -128,6 +136,8 @@ public static class ModelStore
 {
     private const string ConfigFile = "modelo.json";
     private const string ZonesFile = "zonas.receta";
+    private const string HistoryFile = "historial.json";
+    private static readonly object HistoryGate = new();
 
     public static List<string> Names(string root) =>
         Directory.Exists(root)
@@ -167,6 +177,37 @@ public static class ModelStore
             File.Delete(file);
     }
 
+    /// <summary>Cuantas veces leyo cada variante con este modelo (inspecciones y Aprender).</summary>
+    public static Dictionary<string, int> History(string root, string name)
+    {
+        string file = Path.Combine(root, name, HistoryFile);
+        try
+        {
+            return File.Exists(file)
+                ? JsonSerializer.Deserialize<Dictionary<string, int>>(File.ReadAllText(file)) ?? new()
+                : new();
+        }
+        catch (Exception)
+        {
+            return new();   // historial roto: se empieza de cero, no se deja de leer
+        }
+    }
+
+    /// <summary>Suma lecturas al historial del modelo. Solo si el modelo esta guardado.</summary>
+    public static void AddHistory(string root, string name, IEnumerable<string> keys)
+    {
+        string dir = Path.Combine(root, name);
+        lock (HistoryGate)   // la carpeta se escanea en otro hilo
+        {
+            if (!IsValidName(name) || !File.Exists(Path.Combine(dir, ConfigFile)))
+                return;
+            var counts = History(root, name);
+            foreach (string key in keys)
+                counts[key] = counts.GetValueOrDefault(key) + 1;
+            File.WriteAllText(Path.Combine(dir, HistoryFile), JsonSerializer.Serialize(counts, AppSettings.Json));
+        }
+    }
+
     public static void Delete(string root, string name)
     {
         string dir = Path.Combine(root, name);
@@ -180,7 +221,8 @@ public static class ModelStore
 /// <summary>Registro de lecturas: un CSV por dia, separado por ';' (Excel en español).</summary>
 public static class ReadLog
 {
-    private const string Header = "fecha;modo;modelo;archivo;resultado;leidos;esperados;codigos;formatos;variante;ms;ruta";
+    // notas va al final: los CSV de antes, sin ella, se siguen leyendo igual.
+    private const string Header = "fecha;modo;modelo;archivo;resultado;leidos;esperados;codigos;formatos;variante;ms;ruta;notas";
     private static readonly object Gate = new();
 
     public static string Verdict(int read, int expected) =>
@@ -199,6 +241,7 @@ public static class ReadLog
             string.Join(" | ", results.Select(r => r.Text)),
             string.Join(" | ", results.Select(r => r.PatternName ?? r.Format)),
             stage, ms.ToString(), path,
+            string.Join(" | ", results.Select(r => r.Grade)),
         };
         // Todo entre comillas: la TRAZA lleva ';' dentro y partiria la fila.
         string line = string.Join(";", fields.Select(f => "\"" + f.Replace("\"", "\"\"") + "\""));
@@ -215,6 +258,59 @@ public static class ReadLog
             writer.WriteLine(line);
         }
         return file;
+    }
+
+    /// <summary>Un dia de un modelo: cuantas fotos, como salieron y que notas sacaron sus codigos.</summary>
+    /// <param name="Grades">Codigos con nota A, B, C, D y F, en ese orden.</param>
+    public sealed record Rate(string Day, string Model, int Photos, int Ok, int Partial, int Ng, int[] Grades);
+
+    public const string GradeLetters = "ABCDF";
+
+    /// <summary>Tasa de lectura por dia y modelo, de todos los CSV de la carpeta. El dia mas reciente primero.</summary>
+    public static List<Rate> Rates(string folder)
+    {
+        var rows = new List<string[]>();
+        lock (Gate)   // que no se lea una fila a medio escribir
+        {
+            foreach (string file in Directory.Exists(folder) ? Directory.GetFiles(folder, "lecturas_*.csv") : Array.Empty<string>())
+            {
+                // FileShare.ReadWrite: con el CSV abierto en Excel tambien se puede leer.
+                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var parser = new Microsoft.VisualBasic.FileIO.TextFieldParser(stream, Encoding.UTF8)
+                {
+                    Delimiters = new[] { ";" },
+                    HasFieldsEnclosedInQuotes = true,
+                };
+                parser.ReadLine();   // cabecera
+                while (!parser.EndOfData)
+                    if (parser.ReadFields() is { Length: >= 5 } fields)
+                        rows.Add(fields);
+            }
+        }
+        return rows
+            .GroupBy(f => (Day: f[0].Length >= 10 ? f[0][..10] : f[0], Model: f[2]))
+            .OrderByDescending(g => g.Key.Day).ThenBy(g => g.Key.Model, StringComparer.OrdinalIgnoreCase)
+            .Select(g => new Rate(g.Key.Day, g.Key.Model, g.Count(),
+                g.Count(f => f[4] == "OK"), g.Count(f => f[4] == "PARCIAL"), g.Count(f => f[4] == "NG"),
+                GradeLetters.Select(letter => g.Sum(f => f.Length > 12 ? f[12].Count(c => c == letter) : 0)).ToArray()))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Copia una foto que no salio OK a <c>carpeta\AAAAMMDD\NG_foto.jpg</c>. Una foto que ya
+    /// esta en esa carpeta (se esta revisando) no se vuelve a copiar.
+    /// </summary>
+    /// <returns>Donde quedo, o null si no se copio.</returns>
+    public static string? KeepFailed(string folder, string path, string verdict)
+    {
+        string root = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (Path.GetFullPath(path).StartsWith(root, StringComparison.OrdinalIgnoreCase))
+            return null;
+        string day = Path.Combine(folder, DateTime.Now.ToString("yyyyMMdd"));
+        Directory.CreateDirectory(day);
+        string target = Path.Combine(day, $"{verdict}_{Path.GetFileName(path)}");
+        File.Copy(path, target, overwrite: true);
+        return target;
     }
 }
 
@@ -252,6 +348,15 @@ internal static class InspectorChecks
                 "validacion de formatos");
             Check(ModelStore.Names(root).SequenceEqual(new[] { "EBR prueba" }), "lista de modelos");
 
+            // Historial: suma por variante y solo en modelos guardados.
+            ModelStore.AddHistory(root, "EBR prueba", new[] { "gris", "zona 2 · formato" });
+            ModelStore.AddHistory(root, "EBR prueba", new[] { "gris" });
+            ModelStore.AddHistory(root, "no guardado", new[] { "gris" });
+            var history = ModelStore.History(root, "EBR prueba");
+            Check(history.Count == 2 && history["gris"] == 2 && history["zona 2 · formato"] == 1
+                  && ModelStore.History(root, "no guardado").Count == 0 && !Directory.Exists(Path.Combine(root, "no guardado")),
+                "historial de lecturas");
+
             // Sin zonas se borra el archivo de zonas viejo.
             ModelStore.Save(root, "EBR prueba", config, null);
             Check(ModelStore.Load(root, "EBR prueba").Zones is null, "guardar sin zonas dejo las viejas");
@@ -265,13 +370,27 @@ internal static class InspectorChecks
 
             // Registro: la TRAZA lleva ';' y tiene que quedar en UNA columna.
             var traza = new CodeResult("I20260420-006-00177;MAIN;EBR80757432;1;", "DataMatrix", "TRAZA",
-                Array.Empty<OpenCvSharp.Point>(), "gris", 10);
+                Array.Empty<OpenCvSharp.Point>(), "gris", 10) { Grade = 'C' };
             string file = ReadLog.Append(root, "m", @"C:\x\foto.jpg", new[] { traza }, 2, "gris", 10, "foto");
             ReadLog.Append(root, "m", @"C:\x\otra.jpg", Array.Empty<CodeResult>(), 2, "sin detecciones", 5, "carpeta");
             var lines = File.ReadAllLines(file, Encoding.UTF8);
             Check(lines.Length == 3 && lines[0].StartsWith("fecha;"), "cabecera o filas del CSV");
             Check(lines[1].Contains("\"I20260420-006-00177;MAIN;EBR80757432;1;\"") && lines[1].Contains("\"PARCIAL\""), "fila con TRAZA");
             Check(lines[2].Contains("\"NG\""), "fila sin lectura");
+
+            // Tasa por dia y modelo, con las notas; una fila vieja sin columna de notas no rompe nada.
+            File.AppendAllText(file, "\"2020-01-02 08:00:00\";\"foto\";\"m\";\"v.jpg\";\"OK\";\"2\";\"2\";\"a | b\";\"\";\"gris\";\"9\";\"C:\\v.jpg\"\r\n", new UTF8Encoding(true));
+            var rates = ReadLog.Rates(root);
+            Check(rates.Count == 2 && rates[0].Photos == 2 && rates[0].Partial == 1 && rates[0].Ng == 1 && rates[0].Ok == 0
+                  && rates[0].Grades.Sum() == 1 && rates[1].Day == "2020-01-02" && rates[1].Ok == 1 && rates[1].Grades.Sum() == 0,
+                "tasa de lectura por dia");
+
+            // Fotos no OK: se copian por dia; una que ya esta ahi no se copia sobre si misma.
+            string photo = Path.Combine(root, "foto.jpg");
+            File.WriteAllText(photo, "x");
+            string? kept = ReadLog.KeepFailed(Path.Combine(root, "No OK"), photo, "NG");
+            Check(kept is not null && File.Exists(kept) && Path.GetFileName(kept) == "NG_foto.jpg"
+                  && ReadLog.KeepFailed(Path.Combine(root, "No OK"), kept, "NG") is null, "copia de fotos no OK");
             Check(ReadLog.Verdict(0, 2) == "NG" && ReadLog.Verdict(1, 2) == "PARCIAL" && ReadLog.Verdict(2, 2) == "OK", "veredicto");
 
             File.WriteAllText(report, "Todo OK");

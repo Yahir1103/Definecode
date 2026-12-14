@@ -23,9 +23,16 @@ public static class Learning
     public static string KeyOf(string stage) => Regex.Replace(Regex.Replace(stage, @" x[\d.]+", " x"), @" \([\d.]+×\)$", "");
 
     /// <summary>Las variantes que leyeron, de la que mas codigos saco a la que menos.</summary>
+    /// <remarks>
+    /// "zona N · formato" va arriba de todo: solo gana en una zona donde los filtros no
+    /// leyeron, y ahi tiene que ir antes que ellos. Sus victorias no se comparan con las
+    /// de "gris", que suma las de todas las zonas. Quien la quiera despues de los
+    /// filtros (zona casi siempre nitida) la baja a mano en el Inspector.
+    /// </remarks>
     public static List<string> Rank(IEnumerable<CodeResult> results) => results
         .GroupBy(r => KeyOf(r.Stage))
-        .OrderByDescending(g => g.Count())
+        .OrderByDescending(g => g.Key.EndsWith(" · formato"))
+        .ThenByDescending(g => g.Count())
         .ThenBy(g => g.Key, StringComparer.Ordinal)
         .Select(g => g.Key)
         .ToList();

@@ -287,10 +287,30 @@ así que cada foto la recorre entera buscándola, aprenda lo que aprenda, y la p
 de lo aprendido se suma. El informe avisa cuando se leyeron menos códigos de los
 esperados.
 
-Con la lectura por formato se aprende **por zona**: `zona 2 · formato`. En esa zona
-la deducción va lo primero, antes que cualquier filtro, porque es lo que la lee; en
-las demás zonas no se intenta hasta el final (en la del SERIAL sería un intento de
-~2.5 s tirado). Los ~600 ms que quedan son casi todos la propia deducción.
+Con la lectura por formato se aprende **por zona**: `zona 2 · formato`. Aprender la
+pone arriba de la lista, así que en esa zona la deducción va antes que cualquier
+filtro, porque es lo que la lee; en las demás zonas no se intenta hasta el final (en
+la del SERIAL sería un intento de ~2.5 s tirado). Los ~600 ms que quedan son casi
+todos la propia deducción.
+
+### Orden de la escalera (a mano)
+
+En Configuración, la pestaña **Orden de la escalera** enseña cada filtro que ha leído
+con este modelo, cuántas veces y qué porcentaje. El historial se lleva solo: cada
+inspección (foto o carpeta) y cada Aprender suman en `historial.json`, dentro de la
+carpeta del modelo, en cuanto el modelo está guardado.
+
+Lo **marcado** es lo que se prueba primero, **en ese orden, de arriba abajo**; si nada
+de eso lee, sigue el resto de la escalera como siempre, así que reordenar nunca hace
+leer menos. ▲ Subir y ▼ Bajar mueven la fila elegida, *Ordenar por lecturas* las pone
+de más a menos. Al aceptar, el orden pasa al modelo (Ctrl+S para guardarlo). Por zona
+el orden es: los filtros de la zona, luego los `localizado · …` en cada símbolo chico
+que encuentre el rescate, y libdmtx al final. `zona N · formato` va **antes** de los
+filtros si está por encima de todos ellos en la lista, y **después** si no: sirve para
+una zona casi siempre nítida donde la deducción (~0.5 s) es el último recurso.
+
+Medido en las 15 JPG con las zonas del modelo `QR BORROSO`: `zona 2 · formato` arriba,
+661 ms por foto; debajo de `gris`, 729 ms. Los mismos 30/30 códigos.
 
 Desde consola, para medir sin interfaz:
 
@@ -300,12 +320,12 @@ dotnet run -- --max 1 --fast --aprender (Get-ChildItem C:\fotos\*.jpg).FullName
 
 ### Configuración (Ctrl+,)
 
-Dos pestañas. **Modelo**: esfuerzo (Fast / Balanced / Thorough), códigos esperados
+Tres pestañas. **Modelo**: esfuerzo (Fast / Balanced / Thorough), códigos esperados
 —en cuanto los junta, el lector para—, solo formatos conocidos y **solo dentro de las
 zonas**, y **Lectura por formato**: *Activada* (sí/no) y *Formatos*, uno por línea
 (la flecha del campo abre un editor de varias líneas). Un formato mal escrito no deja
 aceptar y dice por qué; la barra de estado enseña `por formato (N)` cuando está
-encendida. **General**: carpeta de modelos, registro de lecturas y su carpeta, escalera
+encendida. **Orden de la escalera**: ver arriba. **General**: carpeta de modelos, registro de lecturas y su carpeta, fotos no OK y su carpeta, escalera
 y su ritmo, y reabrir la última carpeta al arrancar. Las preferencias viven en
 `%APPDATA%\Ilsan.DataMatrix\inspector.json`.
 
@@ -313,9 +333,37 @@ y su ritmo, y reabrir la última carpeta al arrancar. Las preferencias viven en
 
 Cada inspección (foto o carpeta) añade una fila a
 `Documentos\Ilsan DataMatrix\Registros\lecturas_AAAAMMDD.csv`: fecha, modo, modelo,
-archivo, resultado, leídos/esperados, códigos, formatos, variante, ms y ruta. Separado
-por `;` y entre comillas, con BOM, para que Excel lo abra tal cual (la TRAZA lleva `;`
-dentro y sigue en una sola columna). Ver → Abrir carpeta de registros.
+archivo, resultado, leídos/esperados, códigos, formatos, variante, ms, ruta y notas.
+Separado por `;` y entre comillas, con BOM, para que Excel lo abra tal cual (la TRAZA
+lleva `;` dentro y sigue en una sola columna). Ver → Abrir carpeta de registros.
+
+**Ver → Tasa de lectura** junta todos esos CSV por día y modelo: fotos, % OK, OK /
+PARCIAL / NG y cuántos códigos sacaron cada nota. Es para ver la tendencia: un modelo
+que baja de % OK, o cuyas notas se corren hacia C, D y F, avisa de que la impresión,
+la luz o la cámara se degradan antes de que salgan NG.
+
+**Fotos no OK**: cada foto NG o PARCIAL se copia (sin tocar la original) a
+`Documentos\Ilsan DataMatrix\No OK\AAAAMMDD\NG_foto.jpg`, para revisarlas o para
+Aprender con ellas. Se apaga en Configuración → General; ojo, un BMP 4K son ~25 MB.
+Ver → Abrir carpeta de fotos no OK.
+
+### Nota de calidad
+
+Cada código leído lleva una nota, A (mejor) a D, o F. **No es la ISO/IEC 15415**, que
+pide un verificador calibrado y luz controlada; junta dos cosas que el lector ya mide
+en la foto, y la nota es la peor de las dos:
+
+- **Contraste**: percentil 95 menos percentil 5 del gris dentro del símbolo, con los
+  cortes de la ISO (A ≥ 70 %, B ≥ 55, C ≥ 40, D ≥ 20).
+- **Lectura**: el símbolo solo, recortado, se vuelve a leer con lo mínimo: sale en gris
+  (A), con contraste o enfoque (B), solo con lo pesado de la escalera (C), o no salió y
+  se **dedujo por formato (F)**. Se vuelve a probar a propósito: con lo aprendido puede
+  leer primero `contraste` un código que en gris ya salía, y la nota no debe depender
+  del orden de la escalera.
+
+En las fotos de prueba: SERIAL de los BMP 4K, A (80–84 %); TRAZA de los BMP, C (su
+contraste es 52–56 %); SERIAL de las JPG reescaladas, C (solo sale ampliado); TRAZA
+de las JPG, F. Se ve en el detalle, en la columna *Nota* de la lista y sobre la foto.
 
 ### Ancla y zonas
 
@@ -387,7 +435,7 @@ escaneo los usa desde otro hilo, y liberarlos a mitad podía tumbar el programa.
 ## Probar
 
 ```powershell
-dotnet run                                       # auto-test: 16 casos, exit 0 si pasa
+dotnet run                                       # auto-test: 18 casos, exit 0 si pasa
 dotnet run -- "C:\etiqueta.bmp"                  # decodifica (Thorough por defecto)
 dotnet run -- --fast "C:\a.bmp" "C:\b.bmp"       # --fast | --balanced | --thorough
 dotnet run -- --locate "C:\a.bmp"                # qué candidatos ve el nivel 5
