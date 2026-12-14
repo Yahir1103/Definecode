@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using OpenCvSharp;
 using OpenCvSharp.Extensions;
@@ -109,6 +110,11 @@ public class MainForm : Form
             tip: "Arrastra sobre la zona de un código. Repite para cada código.");
         var clear = Command("Borrar zonas", ClearZones, () => idle() && (_fiducial is not null || _pendingOrigin is not null));
         var import = Command("Importar receta (.receta)…", ImportRecipe, idle);
+        var learn = Command("🧠 Aprender", Learn, () => idle() && _files.Items.Count > 0,
+            tip: "Lee unas fotos de la lista, aprende qué filtros leen en este modelo y los prueba primero. "
+                + "Mide antes y después, y tú decides si se usa.");
+        learn.Menu.Text = "🧠 Aprender de las fotos…";
+        var forget = Command("Olvidar lo aprendido", ForgetLearned, () => idle() && _model.Learned.Count > 0);
         var settings = Command("⚙ Configuración", OpenSettings, idle, Keys.Control | Keys.Oemcomma,
             "Esfuerzo, códigos a leer, solo zonas, registro… (Ctrl+,)");
         settings.Menu.ShortcutKeyDisplayString = "Ctrl+,";
@@ -134,6 +140,7 @@ public class MainForm : Form
         menu.Items.Add(MenuOf("Inspección", inspect.Menu, scanAll.Menu, stop.Menu));
         menu.Items.Add(MenuOf("Modelo", save.Menu, saveAs.Menu, delete.Menu, new ToolStripSeparator(),
             anchor.Menu, zone.Menu, clear.Menu, _useZonesMenu, new ToolStripSeparator(),
+            learn.Menu, forget.Menu, new ToolStripSeparator(),
             import.Menu, Item("Abrir carpeta de modelos", () => OpenInExplorer(_settings.ModelsFolder))));
         menu.Items.Add(MenuOf("Ver", Item("Reiniciar zoom", ResetView, Keys.Control | Keys.D0), _showLadderMenu,
             new ToolStripSeparator(), Item("Abrir carpeta de registros", () => OpenInExplorer(_settings.LogFolder))));
@@ -157,7 +164,8 @@ public class MainForm : Form
             open.Button, new ToolStripSeparator(),
             new ToolStripLabel("Modelo:"), _models, save.Button, new ToolStripSeparator(),
             inspect.Button, scanAll.Button, stop.Button, new ToolStripSeparator(),
-            anchor.Button, zone.Button, clear.Button, _useZones,
+            anchor.Button, zone.Button, clear.Button, _useZones, new ToolStripSeparator(),
+            learn.Button,
             settings.Button,
         });
 
@@ -328,7 +336,9 @@ public class MainForm : Form
         _modelInfo.Text = $"{_model.Effort} · {_model.MaxCodes} código(s)"
             + (_model.OnlyZones ? " · solo zonas" : "")
             + (_model.OnlyKnownFormats ? " · solo SERIAL/TRAZA" : "")
-            + $" · {zones}";
+            + (_model.ActiveFormats().Length > 0 ? $" · por formato ({_model.ActiveFormats().Length})" : "")
+            + $" · {zones}"
+            + (_model.Learned.Count > 0 ? $" · aprendido ({_model.Learned.Count})" : "");
     }
 
     private void ShowHelp() => MessageBox.Show(this,
@@ -342,7 +352,12 @@ public class MainForm : Form
         "  2. ⚓ Marcar ancla: arrastra sobre algo que siempre esté igual.\n" +
         "  3. ▭ Añadir zona: arrastra sobre cada código.\n" +
         "  4. ⚙ Configuración: esfuerzo, códigos a leer, solo zonas.\n" +
-        "  5. Guardar (Ctrl+S) y ponle nombre, p. ej. el número de parte.\n\n" +
+        "  5. Guardar (Ctrl+S) y ponle nombre, p. ej. el número de parte.\n" +
+        "  6. 🧠 Aprender con la carpeta abierta: el modelo aprende qué filtros\n" +
+        "     leen sus fotos y los prueba primero. Te enseña antes/después.\n" +
+        "  7. TRAZA muy borrosa: en ⚙ Configuración › Lectura por formato,\n" +
+        "     actívala y escribe su formato, p. ej. I{fecha}-{####}-{####};MAIN;...\n" +
+        "     Se deduce el texto que encaja con la foto; si ninguno destaca, no inventa.\n\n" +
         "Vista: rueda = zoom · arrastrar o botón derecho = mover · doble clic = reiniciar.\n" +
         "Esc = detener, o cancelar el marcado.\n\n" +
         "Resultado: OK = todos los códigos esperados · PARCIAL = algunos · NG = ninguno.",
@@ -401,6 +416,15 @@ public class MainForm : Form
         dialog.Controls.Add(buttons);
         dialog.AcceptButton = ok;
         dialog.CancelButton = cancel;
+        dialog.FormClosing += (_, e) =>
+        {
+            // Un formato mal escrito: avisar y dejar el dialogo abierto para corregirlo.
+            if (dialog.DialogResult == DialogResult.OK && model.FormatError() is { } error)
+            {
+                MessageBox.Show(dialog, "Este formato no vale:\n\n" + error, "Lectura por formato", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                e.Cancel = true;
+            }
+        };
         if (dialog.ShowDialog(this) != DialogResult.OK)
             return;
 
@@ -816,13 +840,16 @@ public class MainForm : Form
 
     // ================= inspeccion =================
 
-    private static ReaderOptions ReaderFor(ModelConfig model, IReadOnlyList<Rect>? rois) => new()
+    private static ReaderOptions ReaderFor(ModelConfig model, IReadOnlyList<Rect>? rois, IReadOnlyList<string>? learned = null) => new()
     {
+        Learned = learned ?? model.Learned.ToArray(),
         Effort = model.Effort,
         MaxCodes = model.MaxCodes,
         RequirePatternMatch = model.OnlyKnownFormats,
         Rois = rois ?? Array.Empty<Rect>(),
         RoiFallback = !model.OnlyZones,
+        // Un formato mal escrito a mano en modelo.json haria fallar al lector: se ignora la lectura por formato.
+        Formats = model.FormatError() is null ? model.ActiveFormats() : Array.Empty<string>(),
     };
 
     /// <summary>Zonas para esta foto segun el modelo activo. Solo en el hilo de UI.</summary>
@@ -976,7 +1003,8 @@ public class MainForm : Form
         var lines = new List<string>
         {
             $"{Path.GetFileName(_currentPath)}   {_currentImage.Width}×{_currentImage.Height}",
-            $"Modelo: {_modelName ?? "sin modelo"} ({_model.Effort}, {_model.MaxCodes} código(s))",
+            $"Modelo: {_modelName ?? "sin modelo"} ({_model.Effort}, {_model.MaxCodes} código(s)"
+                + (_model.Learned.Count > 0 ? ", aprendido)" : ")"),
         };
         if (run is null)
         {
@@ -1128,6 +1156,134 @@ public class MainForm : Form
         }
     }
 
+    // ================= aprender =================
+
+    /// <summary>Muestras por aprendizaje. Mas apenas cambia lo aprendido y alarga la espera.</summary>
+    private const int LearnSamples = 30;
+
+    /// <summary>
+    /// Calibra el modelo con fotos de la lista (ver <see cref="Learning"/>). Va por
+    /// el mismo carril que la carpeta completa: bloquea el modelo y se para con Detener.
+    /// </summary>
+    private async void Learn()
+    {
+        if (_scan is not null || _files.Items.Count == 0)
+            return;
+        StopLadder();
+        CancelMarking(null);
+        var all = _files.Items.Cast<ListViewItem>().Select(i => (string)i.Tag!).ToList();
+        // Repartidas por toda la lista y no las primeras: la carpeta suele ir por
+        // hora, y la luz o el lote cambian a lo largo del dia.
+        int count = Math.Min(LearnSamples, all.Count);
+        var paths = Enumerable.Range(0, count).Select(k => all[k * all.Count / count]).ToList();
+        var model = AppSettings.Clone(_model);
+        var zones = _zonesOn ? _fiducial : null;
+
+        _scan = new CancellationTokenSource();
+        var token = _scan.Token;
+        _stopping = false;
+        _progress.Maximum = paths.Count * 2;
+        _progress.Value = 0;
+        _progress.Visible = true;
+        RefreshUi();
+        var progress = new Progress<string>(text =>
+        {
+            if (IsDisposed)
+                return;
+            _status.Text = text;
+            _progress.Value = Math.Min(_progress.Maximum, _progress.Value + 1);
+        });
+
+        Learning.Report? report = null;
+        string? error = null;
+        try
+        {
+            report = await Task.Run(() => Learning.Calibrate(paths,
+                (image, learned) => ReaderFor(model, zones is null ? null : Zones(zones, model, image, out _), learned),
+                progress, token), token);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { error = ex.Message; }
+        finally
+        {
+            _scan.Dispose();
+            _scan = null;
+            _stopping = false;
+            if (!IsDisposed)
+            {
+                _progress.Visible = false;
+                RefreshUi();
+            }
+        }
+        if (IsDisposed)
+            return;
+        if (report is null)
+        {
+            _status.Text = error is null ? "Aprendizaje detenido." : $"No se pudo aprender: {error}";
+            return;
+        }
+        OfferLearned(report, model.MaxCodes);
+    }
+
+    private void OfferLearned(Learning.Report r, int expectedPerPhoto)
+    {
+        if (r.Learned.Count == 0)
+        {
+            MessageBox.Show(this, $"En {r.Photos} foto(s) no se leyó ningún código: no hay nada que aprender.",
+                "Aprender", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            _status.Text = "Nada que aprender.";
+            return;
+        }
+
+        // ponytail: 10 % de margen para no llamar mejora al ruido de medir.
+        bool better = r.Lost == 0 && r.MsAfter < r.MsBefore * 0.9;
+        var text = new StringBuilder();
+        text.AppendLine($"Muestras: {r.Photos} foto(s) de la lista.");
+        text.AppendLine($"Tiempo medio por foto: {r.MsBefore:0} ms → {r.MsAfter:0} ms"
+            + (r.MsAfter > 0 ? $" ({r.MsBefore / r.MsAfter:0.0}×)" : ""));
+        text.AppendLine($"Códigos leídos: {r.CodesBefore} → {r.CodesAfter}"
+            + (r.Lost > 0 ? $" — OJO: {r.Lost} foto(s) leyeron menos" : " — ninguno perdido"));
+        text.AppendLine("Cada foto se comprobó con lo aprendido de las demás, como si fuera nueva.");
+        text.AppendLine();
+        text.AppendLine("Filtros que leyeron:");
+        foreach (var (key, wins) in r.Wins.Take(8))
+            text.AppendLine($"   {wins,3} ×  {key}");
+        if (r.Wins.Count > 8)
+            text.AppendLine($"   … y {r.Wins.Count - 8} más");
+        int expected = expectedPerPhoto * r.Photos;
+        if (r.CodesBefore < expected)
+        {
+            text.AppendLine();
+            text.AppendLine($"Se esperaban {expected} códigos y se leyeron {r.CodesBefore}. Buscar un código que no "
+                + "sale recorre la escalera entera en cada foto, se aprenda lo que se aprenda.");
+        }
+        text.AppendLine();
+        text.Append(better ? "¿Usar lo aprendido en este modelo?" : "Con estas fotos no sale más rápido. ¿Usarlo de todos modos?");
+
+        var answer = MessageBox.Show(this, text.ToString(), "Aprender", MessageBoxButtons.YesNo,
+            better ? MessageBoxIcon.Question : MessageBoxIcon.Information,
+            better ? MessageBoxDefaultButton.Button1 : MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes)
+        {
+            _status.Text = "No se aplicó lo aprendido.";
+            return;
+        }
+        _model.Learned = r.Learned.ToList();
+        _dirty = true;
+        InvalidateRuns();
+        RefreshUi();
+        _status.Text = $"Aprendido: {r.Learned.Count} filtro(s) se prueban primero. Guarda el modelo (Ctrl+S) para conservarlo.";
+    }
+
+    private void ForgetLearned()
+    {
+        _model.Learned = new();
+        _dirty = true;
+        InvalidateRuns();
+        RefreshUi();
+        _status.Text = "Olvidado lo aprendido: vuelve la escalera completa en su orden.";
+    }
+
     /// <summary>Esc / "Detener": para la carpeta (al acabar la foto en curso) y la escalera.</summary>
     private void StopAll()
     {
@@ -1199,20 +1355,24 @@ public class MainForm : Form
                     if (cts.IsCancellationRequested)
                         return;
                     n++;
+                    // La lectura por formato se explica en imagenes: esas siempre se
+                    // ven, y se guardan enteras para ampliarlas con un clic.
+                    bool explains = step.Label.Contains(" · formato");
                     // ponytail: tope fijo. Una JPG da ~1150 pasos; tantas miniaturas
                     // (3 ventanas cada una) ahogan la UI. Pasado el tope solo se
                     // muestran las que leyeron.
-                    if (shown >= MaxTiles && step.Text is null)
+                    if (shown >= MaxTiles && step.Text is null && !explains)
                         continue;
                     shown++;
                     var thumb = Thumbnail(step.Image, 150);
+                    var full = explains ? BitmapConverter.ToBitmap(step.Image) : null;
                     string label = step.Label;
                     string? text = step.Text;
                     int index = n;
 
                     try
                     {
-                        _steps.BeginInvoke(() => AddTile(thumb, label, text, index, cts));
+                        _steps.BeginInvoke(() => AddTile(thumb, full, label, text, index, cts));
                     }
                     catch (InvalidOperationException)
                     {
@@ -1258,17 +1418,21 @@ public class MainForm : Form
         foreach (var tile in tiles)
         {
             foreach (Control child in tile.Controls)
+            {
                 if (child is PictureBox { Image: { } bmp })
                     bmp.Dispose();
+                (child.Tag as Bitmap)?.Dispose();
+            }
             tile.Dispose();
         }
     }
 
-    private void AddTile(Bitmap thumb, string label, string? text, int index, CancellationTokenSource cts)
+    private void AddTile(Bitmap thumb, Bitmap? full, string label, string? text, int index, CancellationTokenSource cts)
     {
         if (cts.IsCancellationRequested || _live != cts)
         {
             thumb.Dispose();
+            full?.Dispose();
             return;   // llego tarde: ya hay otra foto seleccionada
         }
 
@@ -1299,11 +1463,44 @@ public class MainForm : Form
         };
         tile.Controls.Add(box);
         tile.Controls.Add(caption);
-        _tips.SetToolTip(box, hit ? $"{label}\n=> {text}" : label);
+        string tip = hit ? $"{label}\n=> {text}" : label;
+        if (full is not null)
+        {
+            string title = $"{index}. {tip}";
+            box.Tag = full;   // ClearSteps lo libera
+            box.Cursor = Cursors.Hand;
+            box.Click += (_, _) => ShowBig(full, title);
+            tip += "\n(clic para ampliar)";
+        }
+        _tips.SetToolTip(box, tip);
 
         _steps.Controls.Add(tile);
         _steps.ScrollControlIntoView(tile);   // seguir el avance sin tocar la barra
         _stepsHeader.Text = hit ? $"  Paso {index}: {label} — LEÍDO {text}" : $"  Paso {index}: {label}";
+    }
+
+    /// <summary>Un paso de la lectura por formato, en grande y con su explicacion entera.</summary>
+    private void ShowBig(Bitmap image, string label)
+    {
+        double scale = Math.Min(2.0, Math.Min(1100.0 / image.Width, 760.0 / image.Height));
+        using var view = new Form
+        {
+            Text = "Lectura por formato",
+            StartPosition = FormStartPosition.CenterParent,
+            ClientSize = new Size((int)(image.Width * scale), (int)(image.Height * scale) + 64),
+            MinimizeBox = false,
+            ShowInTaskbar = false,
+            BackColor = Color.Black,
+        };
+        view.Controls.Add(new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, Image = image });
+        view.Controls.Add(new Label
+        {
+            Dock = DockStyle.Bottom, Height = 64, Padding = new Padding(10, 6, 10, 6),
+            Text = label, ForeColor = Color.White, BackColor = Color.FromArgb(40, 40, 40),
+        });
+        view.KeyPreview = true;
+        view.KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) view.Close(); };
+        view.ShowDialog(this);   // el Bitmap es de la miniatura: la ventana no lo libera
     }
 
     /// <summary>Miniatura: la variante puede ser 4K, no se puede mostrar entera.</summary>

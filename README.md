@@ -37,9 +37,12 @@ Un decode puede salir con basura pegada alrededor del payload bueno. `AllowTrimm
 el resultado viene marcado con `Trimmed = true` para que el MES pueda revisarlo.
 
 Lo que **no** hace, ni con `AllowTrimmed`, es rellenar campos que no leyó. Si el
-payload en sí está dañado, el patrón no casa y no hay resultado. Reconstruir un TRAZA
+payload en sí está dañado, el patrón no casa y no hay resultado. Rellenar un TRAZA
 desde el formato conocido daría una cadena compuesta de lo que ya sabías (parte,
 fecha, literales) con la única parte informativa —el número de secuencia— inventada.
+La [lectura por formato](#lectura-por-formato) es otra cosa: no rellena nada, elige
+el texto cuyo símbolo impreso coincide con los píxeles, y si ninguno destaca no
+devuelve nada.
 
 Sólo se recorta basura que **no** sea letra ni dígito. `SERIAL` exige bordes: en
 `EBR29937092260618168763V35` (una lectura corrupta real) casaría
@@ -106,11 +109,69 @@ En los JPG el Data Matrix mide **22 px** (~1.3 px por módulo) porque son pantal
 reescalados. Aun así salen los 15, con seriales **consecutivos** (…0264 a …0278), que
 es la prueba de que son lecturas buenas y no ruido.
 
-El **segundo símbolo de los JPG** (el TRAZA impreso en la placa) no sale, y no es
-cuestión de insistir: probado con 81 combinaciones de recorte, tamaño y ampliación,
-más los canales R/G/B por separado — cero. Tiene un borrón encima de la fila superior
-del patrón de tiempo, y sin patrón de tiempo no hay forma de fijar la rejilla de
-módulos. En los BMP a 4K ese mismo código sale sin problema.
+El **segundo símbolo de los JPG** (el TRAZA impreso en la placa) no sale con la
+escalera, y no es cuestión de filtros. Mide los mismos ~22 px que el SERIAL pero lleva
+~40 caracteres, así que tiene unos 22×22 módulos: **~1 px por módulo**, menos píxeles
+que módulos. Probado con 36 450 variantes por foto (canales, ampliación ×3–×10,
+enfoque, Otsu, adaptativo, giros) en las 15 JPG: cero. La prueba inversa lo confirma:
+el TRAZA de un BMP 4K (68 px) reducido y guardado en JPG se lee hasta la mitad de
+tamaño (34 px, ~1.5 px/módulo) y deja de leerse a 1/2.5 (27 px). Las JPG están a
+1/3.4. Ningún binarizador lo va a leer; la **lectura por formato** sí (abajo). Guardar
+la foto a **≥ 2048 px de ancho** (o el BMP completo) sigue siendo lo mejor.
+
+### Lectura por formato
+
+Cuando se sabe **cómo es** el texto, no hace falta ver cada módulo. La TRAZA de esta
+línea es siempre `I{fecha}-{####}-{####};MAIN;EBR80757432;1;`: solo cambian la fecha
+y dos números. En vez de binarizar, se **imprime** cada candidato como lo haría la
+impresora (mismo ECC200, misma corrección Reed-Solomon), se desenfoca como la cámara
+y se compara con los píxeles. Gana el que más se parece.
+
+```csharp
+using var reader = new DataMatrixReader(new ReaderOptions
+{
+    Rois = zonas,                    // solo dentro de zonas: buscar en toda la foto saldría carísimo
+    Formats = new[] { "I{fecha}-{####}-{####};MAIN;EBR80757432;1;" },
+});
+```
+
+- `{fecha}` = `AAAAMMDD` de los últimos 2 años (y mañana). `{#}` a `{#####}` = un
+  número de 1 a 5 cifras, con ceros delante. Lo demás es literal. Varios formatos =
+  se prueban todos y gana el que mejor encaja.
+- **No inventa.** La corrección de errores hace que dos textos que difieren en un
+  dígito difieran en ~80 módulos, así que el bueno destaca: se exige que el segundo
+  mejor tenga **≥ 1.5×** su error. En las fotos reales el bueno sale con 2.2–3.5×;
+  con un formato equivocado el mejor sale con 1.00–1.04× y se descarta. El resultado
+  lo dice: variante `zona 2 · formato (2.6×)`.
+- Solo corre en las zonas que no dieron nada, después de la escalera.
+
+**En el Inspector se ve paso a paso.** Al inspeccionar una foto, la escalera enseña
+la deducción en 7 miniaturas (clic = en grande, con su explicación): 1. la zona y
+dónde se encontró el símbolo; 2. la rejilla ajustada sobre los píxeles; 3. lo que ya
+se sabía por el formato (en azul, lo que hay que deducir); 4. el ganador impreso;
+5. ganador y segundo desenfocados como la cámara, junto a la foto y a su mapa de
+error; 6. los módulos que separan a los dos (en rojo); 7. el veredicto, con lo
+deducido sobre la misma geometría que la foto. Si nada destaca, las mismas imágenes
+explican por qué no se aceptó. Lo dibuja `FormatPictures`, y solo `Trace()` lo paga.
+
+Medido sobre las 15 JPG, con el formato de enero y `--fast --max 2`:
+
+| zonas | TRAZA | tiempo total (con el SERIAL) |
+|---|---|---|
+| ajustadas (≈50×50 px) | **15/15**, las mismas que el prototipo en Python | 16 s |
+| holgadas (≈100×100 px, dibujadas a mano en el Inspector) | **15/15**, idénticas | 17 s |
+| formato equivocado (`I{fecha}-0{##}-{#####}…`, el de abril) | **0/15** inventadas | 41 s |
+
+Los números de secuencia salen seguidos (0715–0729 y 1052–1122), que es la prueba de
+que son lecturas y no ruido. El caso 16 del auto-test lo hace con un símbolo generado
+a ~0.9 px/módulo: la escalera no lo lee, el formato correcto saca el texto exacto y
+el de otra línea no saca nada.
+
+`ponytail:` el coste es la geometría, no los candidatos (que se puntúan con sumas
+precalculadas: ~20 000 combinaciones en ~30 ms). Una zona sin TRAZA del formato tarda
+~2.5 s en rendirse porque prueba 3 sitios. Si molesta, apagarla en esos modelos.
+Límites: símbolos de hasta 26×26 módulos, codificación ASCII (la que usa esta
+impresora), y fechas fuera de los últimos 2 años no se prueban.
 
 ### Segundo banco: 341 capturas de otra placa
 
@@ -192,11 +253,59 @@ Cada modelo es una carpeta dentro de la carpeta de modelos
 (`Documentos\Ilsan DataMatrix\Modelos` por defecto) con `modelo.json` y, si tiene
 zonas, `zonas.receta`. Modelo → Importar receta… trae un `.receta` de antes.
 
+### Aprender (🧠)
+
+Cada modelo puede **aprender qué filtros leen sus fotos**. Con una carpeta abierta,
+🧠 Aprender lee hasta 30 fotos repartidas por la lista con la escalera completa y
+anota qué variante sacó cada código. Las que ganan se guardan en el modelo, y desde
+entonces el lector **prueba primero solo esas**, también en el rescate de símbolos
+chicos, que es donde se va el tiempo: sin aprender, cada candidato que *no* es un
+código se lleva ~64 variantes antes de descartarse. El resto de la escalera queda de
+respaldo, así que **nunca se lee menos** que sin aprender (el caso 15 del auto-test
+lo verifica, incluso con un aprendido equivocado).
+
+No es una red neuronal, es contar. Un modelo es la misma placa, la misma etiqueta y
+la misma cámara, así que las variantes que leen se repiten. `contraste x12 otsu` y
+`contraste x6 otsu` cuentan como el mismo filtro: la escala sale del tamaño del
+recorte, no del filtro.
+
+Antes de aplicarlo enseña un informe con el antes y el después. Cada foto se
+comprueba con lo aprendido **de las demás**, como si fuera nueva, para no hacer
+trampa. Si no sale al menos un 10 % más rápido, lo dice y propone no usarlo.
+Modelo → Olvidar lo aprendido lo deshace. En la escalera, los pasos de la primera
+pasada llevan `aprendido ·` delante. Medido así:
+
+| fotos | códigos esperados | sin aprender | aprendido |
+|---|---|---|---|
+| 15 JPG reescaladas | 1 | 596 ms | **324 ms** (1.8×), 15/15 igual |
+| 21 BMP 4K | 2 | 145 ms | 132 ms: siempre gana `gris`, no hay qué aprender |
+| 15 JPG reescaladas | 2 | 959 ms | 1045 ms, **peor** |
+| 15 JPG reescaladas, con lectura por formato | 2 | 870 ms, 30/30 | **619 ms** (1.4×), 30/30 |
+
+La penúltima fila es el límite sin formato: la escalera no lee la TRAZA de esas JPG,
+así que cada foto la recorre entera buscándola, aprenda lo que aprenda, y la pasada
+de lo aprendido se suma. El informe avisa cuando se leyeron menos códigos de los
+esperados.
+
+Con la lectura por formato se aprende **por zona**: `zona 2 · formato`. En esa zona
+la deducción va lo primero, antes que cualquier filtro, porque es lo que la lee; en
+las demás zonas no se intenta hasta el final (en la del SERIAL sería un intento de
+~2.5 s tirado). Los ~600 ms que quedan son casi todos la propia deducción.
+
+Desde consola, para medir sin interfaz:
+
+```powershell
+dotnet run -- --max 1 --fast --aprender (Get-ChildItem C:\fotos\*.jpg).FullName
+```
+
 ### Configuración (Ctrl+,)
 
 Dos pestañas. **Modelo**: esfuerzo (Fast / Balanced / Thorough), códigos esperados
 —en cuanto los junta, el lector para—, solo formatos conocidos y **solo dentro de las
-zonas**. **General**: carpeta de modelos, registro de lecturas y su carpeta, escalera
+zonas**, y **Lectura por formato**: *Activada* (sí/no) y *Formatos*, uno por línea
+(la flecha del campo abre un editor de varias líneas). Un formato mal escrito no deja
+aceptar y dice por qué; la barra de estado enseña `por formato (N)` cuando está
+encendida. **General**: carpeta de modelos, registro de lecturas y su carpeta, escalera
 y su ritmo, y reabrir la última carpeta al arrancar. Las preferencias viven en
 `%APPDATA%\Ilsan.DataMatrix\inspector.json`.
 
@@ -278,10 +387,12 @@ escaneo los usa desde otro hilo, y liberarlos a mitad podía tumbar el programa.
 ## Probar
 
 ```powershell
-dotnet run                                       # auto-test: 14 casos, exit 0 si pasa
+dotnet run                                       # auto-test: 16 casos, exit 0 si pasa
 dotnet run -- "C:\etiqueta.bmp"                  # decodifica (Thorough por defecto)
 dotnet run -- --fast "C:\a.bmp" "C:\b.bmp"       # --fast | --balanced | --thorough
 dotnet run -- --locate "C:\a.bmp"                # qué candidatos ve el nivel 5
+dotnet run -- --receta linea.receta --max 2 --fast --formato "I{fecha}-{####}-{####};MAIN;EBR80757432;1;" "C:\fotos\*"
+                                                 # lectura por formato (repetible; necesita --receta)
 ```
 
 `--locate` es la herramienta de ajuste: si una foto no sale, dice si el problema es

@@ -57,11 +57,19 @@ public static class SelfCheck
             args = args[2..];
         }
 
+        // --formato "I{fecha}-{####}-{####};..." (repetible): lectura por formato en las zonas.
+        var formats = new List<string>();
+        while (args[0] == "--formato")
+        {
+            formats.Add(args[1]);
+            args = args[2..];
+        }
+
         // Primer argumento opcional --fast/--balanced/--thorough, para poder medir
         // en campo cuanto cuesta cada modo sobre las mismas fotos.
         var effort = Effort.Thorough;
         var paths = args;
-        if (args[0].StartsWith("--"))
+        if (args[0].StartsWith("--") && args[0] != "--aprender")
         {
             if (!Enum.TryParse(args[0][2..], ignoreCase: true, out effort))
             {
@@ -69,6 +77,25 @@ public static class SelfCheck
                 return 2;
             }
             paths = args[1..];
+        }
+
+        // --aprender: en vez de decodificar, calibra con esas fotos (ver Learning).
+        if (paths.Length > 0 && paths[0] == "--aprender")
+        {
+            var report = Learning.Calibrate(paths[1..], (image, learned) => new ReaderOptions
+            {
+                Effort = effort,
+                MaxCodes = maxCodes,
+                Rois = recipe?.Locate(image, out _) ?? (IReadOnlyList<Rect>)Array.Empty<Rect>(),
+                Learned = learned,
+                Formats = formats,
+            });
+            Console.WriteLine($"{report.Photos} foto(s). Codigos: {report.CodesBefore} antes, {report.CodesAfter} despues ({report.Lost} foto(s) con menos).");
+            Console.WriteLine($"Promedio: {report.MsBefore:0} ms -> {report.MsAfter:0} ms (cada foto con lo aprendido de las demas).");
+            foreach (var (key, wins) in report.Wins)
+                Console.WriteLine($"  {wins,3}  {key}");
+            recipe?.Dispose();
+            return report.Lost == 0 ? 0 : 1;
         }
 
         int failures = 0;
@@ -86,6 +113,7 @@ public static class SelfCheck
                     MaxCodes = maxCodes,
                     RequirePatternMatch = false,   // en campo interesa ver TODO lo que hay
                     Rois = rois,
+                    Formats = formats,
                 });
                 var results = reader.Read(image);
                 if (results.Count == 0)
@@ -495,6 +523,104 @@ public static class SelfCheck
             Assert(hit.Text == Serial, "Trace no marco ningun paso como leido");
             Assert(hit.Label.StartsWith("fuera de las zonas"), $"Trace lo atribuye a '{hit.Label}'");
             LastStage = $"gana {hit.Label}";
+        });
+
+        // Lo aprendido solo cambia el ORDEN: tiene que llegar antes al acierto y,
+        // si esta mal aprendido, leer igual gracias al resto de la escalera.
+        Check("15. lo aprendido acorta el camino y nunca hace perder la lectura", () =>
+        {
+            using var clean = Encode(Serial);
+            Damage(clean, 0.10);
+            using var hard = new Mat();
+            Cv2.GaussianBlur(clean, hard, new Size(0, 0), 2.4);
+
+            using var plain = new DataMatrixReader();
+            var first = plain.Read(hard);
+            Assert(first.Count == 1 && first[0].Stage != "gris", "el caso no ejercita la escalera");
+            var learned = Learning.Rank(first);
+            Assert(learned.SequenceEqual(new[] { Learning.KeyOf(first[0].Stage) }), $"aprendio {string.Join(", ", learned)}");
+
+            int StepsToHit(ReaderOptions options)
+            {
+                using var tracer = new DataMatrixReader(options);
+                int n = 0;
+                foreach (var step in tracer.Trace(hard))
+                {
+                    n++;
+                    if (step.Text is not null)
+                    {
+                        Assert(step.Text == Serial, $"Trace leyo '{step.Text}'");
+                        return n;
+                    }
+                }
+                throw new Exception("Trace no leyo nada");
+            }
+
+            int without = StepsToHit(new ReaderOptions());
+            int with = StepsToHit(new ReaderOptions { Learned = learned });
+            Assert(with < without, $"con lo aprendido {with} pasos, sin aprender {without}");
+
+            using var smart = new DataMatrixReader(new ReaderOptions { Learned = learned });
+            Assert(smart.Read(hard).Single().Text == Serial, "con lo aprendido no lee lo mismo");
+
+            using var wrong = new DataMatrixReader(new ReaderOptions { Learned = new[] { "localizado · nada" } });
+            Assert(wrong.Read(hard).Single().Text == Serial, "un aprendido equivocado hizo perder la lectura");
+            LastStage = $"{without} -> {with} pasos hasta leer ({learned[0]})";
+        });
+
+        // Con ~1 px por modulo no hay filtro que valga: hay menos pixeles que modulos.
+        // Sabiendo el formato si se puede deducir; con un formato equivocado, nada.
+        Check("16. TRAZA ilegible (~0.9 px/modulo) se deduce por formato, no se inventa, y aprendido va primero", () =>
+        {
+            string text = $"I{DateTime.Today.AddDays(-3):yyyyMMdd}-0030-0716;MAIN;EBR80757432;1;";
+            using var symbol = Encode(text);   // libdmtx, como lo haria otra impresora
+            // Girado 4°, reducido a ~0.9 px/modulo y en JPG calidad 75: como las capturas AOI de enero.
+            using var turned = new Mat();
+            var center = new Point2f(symbol.Width / 2f, symbol.Height / 2f);
+            Cv2.WarpAffine(symbol, turned, Cv2.GetRotationMatrix2D(center, 4, 1), symbol.Size(),
+                InterpolationFlags.Linear, BorderTypes.Constant, Scalar.White);
+            using var small = new Mat();
+            Cv2.Resize(turned, small, new Size(0, 0), 0.225, 0.225, InterpolationFlags.Area);
+            using var frame = new Mat(200, 260, small.Type(), new Scalar(60, 90, 60));
+            var placed = new Rect(110, 70, small.Width, small.Height);
+            using (var slot = new Mat(frame, placed))
+                small.CopyTo(slot);
+            Cv2.ImEncode(".jpg", frame, out byte[] jpg, new ImageEncodingParam(ImwriteFlags.JpegQuality, 75));
+            using var photo = Cv2.ImDecode(jpg, ImreadModes.Color);
+            Rect[] zone = { new(placed.X - 8, placed.Y - 8, placed.Width + 16, placed.Height + 16) };
+
+            using var plain = new DataMatrixReader(new ReaderOptions { Effort = Effort.Thorough, Rois = zone, RoiFallback = false });
+            Assert(plain.Read(photo).Count == 0, "se leyo sin formato: el caso no prueba nada");
+
+            using var guessed = new DataMatrixReader(new ReaderOptions
+            {
+                Rois = zone, RoiFallback = false, Formats = new[] { "I{fecha}-{####}-{####};MAIN;EBR80757432;1;" },
+            });
+            var results = guessed.Read(photo);
+            Assert(results.Count == 1 && results[0].Text == text, $"dedujo '{string.Join(" | ", results.Select(r => r.Text))}'");
+            Assert(results[0].PatternName == "TRAZA" && results[0].Stage.StartsWith("zona 1 · formato"), $"{results[0].PatternName} / {results[0].Stage}");
+
+            // Aprendido "zona 1 · formato": es lo PRIMERO que se prueba, no lo ultimo tras toda la escalera.
+            string key = Learning.Rank(results).Single();
+            Assert(key == "zona 1 · formato", $"aprendio '{key}'");
+            using var learned = new DataMatrixReader(new ReaderOptions
+            {
+                Rois = zone, RoiFallback = false, Formats = new[] { "I{fecha}-{####}-{####};MAIN;EBR80757432;1;" }, Learned = new[] { key },
+            });
+            // Todos los pasos son la lectura por formato, explicada en imagenes, y solo el ultimo lee.
+            var steps = learned.Trace(photo).Select(s => (s.Label, s.Text, s.Image.Width)).ToList();
+            Assert(steps.All(s => s.Label.StartsWith("aprendido · zona 1 · formato") && s.Width > 0) && steps.Count == 7
+                   && steps[^1].Text == text && steps.Count(s => s.Text is not null) == 1,
+                $"con lo aprendido: {string.Join(" / ", steps.Take(8).Select(s => s.Label))} ({steps.Count} pasos)");
+            Assert(learned.Read(photo).SingleOrDefault()?.Text == text, "Read con lo aprendido no lo saco");
+
+            // El formato de abril (3 + 5 cifras) no encaja con este simbolo: no debe salir nada.
+            using var wrong = new DataMatrixReader(new ReaderOptions
+            {
+                Rois = zone, RoiFallback = false, Formats = new[] { "I{fecha}-0{##}-{#####};MAIN;EBR80757432;1;" },
+            });
+            Assert(wrong.Read(photo).Count == 0, "con el formato equivocado invento un codigo");
+            LastStage = $"{results[0].Stage}, {guessed.LastMs:0} ms";
         });
 
         Console.WriteLine(failed == 0 ? "Todo OK" : $"{failed} fallo(s)");

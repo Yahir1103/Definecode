@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.ComponentModel.Design;
 using System.Drawing.Design;
 using System.Text;
 using System.Text.Json;
@@ -28,6 +29,29 @@ public sealed class ModelConfig
     [Category("Zonas"), DisplayName("Solo dentro de las zonas")]
     [Description("Sin ancla no se lee nada, y lo que caiga fuera de las zonas se ignora. Sirve para afinar el modelo; en produccion conviene apagarlo: si la zona no da nada, se busca en toda la foto.")]
     public bool OnlyZones { get; set; }
+
+    [Category("Lectura por formato"), DisplayName("Activada")]
+    [Description("Para la TRAZA demasiado borrosa para leerla (~1 px por modulo): prueba cada texto posible de los formatos de abajo y se queda con el que, impreso, se parece a la foto. Solo en las zonas que no dieron nada. Si ningun texto destaca claramente no inventa: queda sin leer. Cuesta ~0.5 s si la encuentra y ~2.5 s si no.")]
+    public bool FormatReading { get; set; }
+
+    [Category("Lectura por formato"), DisplayName("Formatos")]
+    [Description("Uno por linea: el texto fijo tal cual y lo que cambia como campo. {fecha} = AAAAMMDD de los ultimos 2 años; {#} a {#####} = numero de 1 a 5 cifras. Ej.: I{fecha}-{####}-{####};MAIN;EBR80757432;1;")]
+    [Editor(typeof(MultilineStringEditor), typeof(UITypeEditor))]
+    public string Formats { get; set; } = "";
+
+    /// <summary>Los formatos que usa el lector: ninguno si esta apagada.</summary>
+    public string[] ActiveFormats() => FormatReading
+        ? Formats.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        : Array.Empty<string>();
+
+    /// <returns>El primer formato no valido y por que, o null si todos valen.</returns>
+    public string? FormatError() => ActiveFormats()
+        .Select(f => DataFormat.TryParse(f, out string error) ? null : $"{f}\n{error}")
+        .FirstOrDefault(e => e is not null);
+
+    /// <summary>Lo que aprendio "Aprender": se prueba primero. Se ve en la barra de estado; no se edita a mano.</summary>
+    [Browsable(false)]
+    public List<string> Learned { get; set; } = new();
 }
 
 /// <summary>Preferencias del Inspector, comunes a todos los modelos.</summary>
@@ -210,11 +234,22 @@ internal static class InspectorChecks
             using var reference = new Mat(200, 300, MatType.CV_8UC3, Scalar.All(40));
             Cv2.Rectangle(reference, new Rect(20, 20, 40, 30), Scalar.White, -1);
             using (var zones = new Fiducial(reference, new Rect(15, 15, 50, 40), new[] { new Rect(100, 100, 50, 50) }))
-                ModelStore.Save(root, "EBR prueba", new ModelConfig { Effort = Effort.Thorough, MaxCodes = 3, OnlyZones = true }, zones);
+                ModelStore.Save(root, "EBR prueba", new ModelConfig
+                {
+                    Effort = Effort.Thorough, MaxCodes = 3, OnlyZones = true, Learned = { "gris", "localizado · gris x otsu" },
+                    FormatReading = true, Formats = "I{fecha}-{####}-{####};MAIN;EBR80757432;1;\r\n\r\n  I{fecha}-0{##}-{#####};MAIN;EBR80757432;1;  ",
+                }, zones);
             var (config, loaded) = ModelStore.Load(root, "EBR prueba");
             using (loaded)
-                Check(config.Effort == Effort.Thorough && config.MaxCodes == 3 && config.OnlyZones && loaded?.SearchAreas.Count == 1,
+                Check(config.Effort == Effort.Thorough && config.MaxCodes == 3 && config.OnlyZones && loaded?.SearchAreas.Count == 1
+                  && config.Learned.SequenceEqual(new[] { "gris", "localizado · gris x otsu" })
+                  && config.ActiveFormats().SequenceEqual(new[] { "I{fecha}-{####}-{####};MAIN;EBR80757432;1;", "I{fecha}-0{##}-{#####};MAIN;EBR80757432;1;" }),
                     "el modelo no vuelve igual");
+
+            // Formatos: apagada no pasa ninguno; uno mal escrito se detecta.
+            Check(new ModelConfig { Formats = "I{fecha}" }.ActiveFormats().Length == 0, "lectura por formato apagada paso formatos");
+            Check(config.FormatError() is null && new ModelConfig { FormatReading = true, Formats = "SIN CAMPOS" }.FormatError() is not null,
+                "validacion de formatos");
             Check(ModelStore.Names(root).SequenceEqual(new[] { "EBR prueba" }), "lista de modelos");
 
             // Sin zonas se borra el archivo de zonas viejo.

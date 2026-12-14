@@ -12,6 +12,9 @@
     <AssemblyName>Ilsan.DataMatrix</AssemblyName>
     <RootNamespace>Ilsan.DataMatrix</RootNamespace>
     <StartupObject>Ilsan.DataMatrix.SelfCheck</StartupObject>
+    <!-- La lectura por formato son bucles numericos: sin optimizar va ~1.7x mas lenta,
+         y el Inspector se suele lanzar en Debug. -->
+    <Optimize>true</Optimize>
   </PropertyGroup>
 
   <!-- Inspector/ es su propio proyecto; sin esto el glob **/*.cs se lo traga. -->
