@@ -1,170 +1,209 @@
 using System.Diagnostics;
+using System.Text.Json;
 using OpenCvSharp;
 using OpenCvSharp.Extensions;
 using Point = OpenCvSharp.Point;
+using Size = System.Drawing.Size;
 
 namespace Ilsan.DataMatrix.Inspector;
 
 /// <summary>
-/// Inspector visual: abre una carpeta, decodifica cada foto y muestra la escalera
-/// de restauracion paso a paso, marcando cual variante logro leer el codigo.
-/// Sirve para ajustar en campo sin adivinar.
+/// Inspector visual. Flujo: abrir una carpeta, elegir el modelo de la placa,
+/// seleccionar una foto e Inspeccionar (F5). Seleccionar solo MUESTRA la foto:
+/// leer siempre es una accion explicita. La escalera enseña cada variante que
+/// prueba el lector, con la que leyo en verde.
 /// </summary>
 public class MainForm : Form
 {
-    private readonly ListView _files = new();
-    private readonly PictureBox _preview = new();
-    private readonly FlowLayoutPanel _steps = new();
-    private readonly ComboBox _effort = new();
-    private readonly Label _status = new();
-    private readonly TextBox _detail = new();
-    private readonly Button _scanAll = new();
-    private readonly ProgressBar _progress = new();
+    private const string NoModel = "(sin modelo)";
+    private const string StepsTitle = "  Escalera de restauración — cada variante que prueba el lector; en verde, la que leyó";
 
-    private readonly Button _markOrigin = new();
-    private readonly Button _markArea = new();
-    private readonly Button _saveRecipe = new();
-    private readonly Button _loadRecipe = new();
-    private readonly CheckBox _useRecipe = new();
-    private readonly Button _clearAreas = new();
-    private readonly CheckBox _strict = new();
+    private AppSettings _settings = AppSettings.Load();
 
-    private readonly ComboBox _speed = new();
-    private readonly NumericUpDown _maxCodes = new();
-
-    private string? _folder;
-    private CancellationTokenSource? _scan;
-    private CancellationTokenSource? _live;   // trace en vivo de la foto actual
-
-    // Receta: ancla + area relativa. Ver Fiducial en la libreria.
+    // ---- modelo activo: como se lee (config) + donde (ancla y zonas) ----
+    private ModelConfig _model = new();
+    private string? _modelName;          // null = sin modelo
+    private bool _dirty;                 // cambios sin guardar en el modelo
     private Fiducial? _fiducial;
-    private Rect? _pendingOrigin;                    // origen marcado, esperando areas
-    private readonly List<Rect> _pendingAreas = new();  // se acumulan, no se reemplazan
-    private Mat? _currentImage;        // foto mostrada, en coords de imagen
-    private enum Marking { None, Origin, Area }
-    private Marking _marking = Marking.None;
-    private System.Drawing.Point _dragFrom;
-    private Rectangle _dragBox;        // en coordenadas del PictureBox
+    private Rect? _pendingOrigin;        // ancla recien marcada, esperando su primera zona
+    private bool _zonesOn = true;        // "Usar zonas": para comparar con y sin
+    private bool _switchingModel;
 
-    // Zoom/paneo de la vista. La imagen se pinta a mano en vez de dejarsela al
-    // PictureBox, porque hay que poder mapear coordenadas con el zoom aplicado.
+    // ---- fotos y resultados (siempre con la config actual: si cambia, se borran) ----
+    private sealed record Run(IReadOnlyList<CodeResult> Results, string Stage, long Ms, string Note, int Expected)
+    {
+        public string Verdict => ReadLog.Verdict(Results.Count, Expected);
+    }
+    private readonly Dictionary<string, ListViewItem> _rows = new();
+    private readonly Dictionary<string, Run> _runs = new();
+    private string? _currentPath;
+    private Mat? _currentImage;
     private Bitmap? _shown;
+    private Rect? _anchorBox;                                   // overlay ya calculado:
+    private IReadOnlyList<Rect> _zoneBoxes = Array.Empty<Rect>();  // pintar no busca el ancla
+    private int _ticket;                 // la ultima foto pedida; lo viejo se descarta
+
+    private CancellationTokenSource? _scan;
+    private bool _stopping;
+    private CancellationTokenSource? _live;   // escalera en vivo
+
+    // ---- marcado y vista ----
+    private enum Marking { None, Origin, Area }
+    private Marking _marking;
+    private System.Drawing.Point _dragFrom;
+    private Rectangle _dragBox;
     private double _zoom = 1.0;
     private System.Drawing.Point _pan;
     private System.Drawing.Point _panFrom;
     private bool _panning;
-    private readonly Button _stop = new();
-    private readonly Button _resetZoom = new();
 
-    // Uno para todas las miniaturas. Antes cada una creaba su ToolTip, que es una
-    // ventana nativa que nadie liberaba: una fuga de handles por paso.
-    private readonly ToolTip _tips = new();
-    private int _showTicket;   // la ultima foto pedida; las lecturas viejas se descartan
+    // ---- controles ----
+    private readonly ListView _files = new();
+    private readonly PictureBox _preview = new();
+    private readonly FlowLayoutPanel _steps = new();
+    private readonly Label _stepsHeader = new();
+    private readonly Label _verdict = new();
+    private readonly TextBox _detail = new();
+    private readonly ToolTip _tips = new();   // uno para todas las miniaturas: no fuga handles
+    private readonly ToolStripComboBox _models = new();
+    private readonly ToolStripButton _useZones = new("Usar zonas");
+    private readonly ToolStripMenuItem _useZonesMenu = new("Usar zonas del modelo");
+    private readonly ToolStripMenuItem _showLadderMenu = new("Mostrar escalera al inspeccionar");
+    private readonly ToolStripStatusLabel _status = new();
+    private readonly ToolStripStatusLabel _modelInfo = new();
+    private readonly ToolStripProgressBar _progress = new();
+
+    /// <summary>Cada boton y opcion de menu, con cuando esta disponible. RefreshUi los recorre.</summary>
+    private readonly List<(ToolStripItem Item, Func<bool> When)> _rules = new();
 
     /// <param name="folder">Carpeta a abrir al arrancar (opcional): arrastrar una carpeta sobre el .exe.</param>
     public MainForm(string? folder = null)
     {
-        if (folder is not null && Directory.Exists(folder))
-            Shown += (_, _) => LoadFolder(folder);
-
         Text = "Inspector Data Matrix";
-        Width = 1400;
-        Height = 900;
+        Size = new Size(1400, 900);
+        MinimumSize = new Size(900, 600);
         StartPosition = FormStartPosition.CenterScreen;
+        KeyPreview = true;
 
-        var open = new Button { Text = "Abrir carpeta...", Width = 130, Dock = DockStyle.Left };
-        open.Click += (_, _) => PickFolder();
+        bool idle() => _scan is null;
+        bool hasImage() => _currentImage is not null;
 
-        _effort.DropDownStyle = ComboBoxStyle.DropDownList;
-        _effort.Items.AddRange(new object[] { Effort.Fast, Effort.Balanced, Effort.Thorough });
-        _effort.SelectedIndex = 0;
-        _effort.Width = 110;
-        _effort.Dock = DockStyle.Left;
-        _effort.SelectedIndexChanged += (_, _) => ShowSelected();
+        var open = Command("Abrir carpeta…", PickFolder, idle, Keys.Control | Keys.O);
+        var openFiles = Command("Abrir fotos…", PickFiles, idle);
+        var inspect = Command("▶ Inspeccionar", InspectCurrent, hasImage, Keys.F5,
+            "Lee la foto seleccionada (F5). También: Enter o doble clic en la lista.");
+        var scanAll = Command("▶▶ Inspeccionar carpeta", StartScan, () => idle() && _files.Items.Count > 0, Keys.F6,
+            "Lee todas las fotos de la lista (F6) y las anota en el registro.");
+        var stop = Command("■ Detener", StopAll, () => (_scan is not null && !_stopping) || _live is not null,
+            tip: "Detiene la carpeta o la escalera (Esc).");
+        stop.Menu.ShortcutKeyDisplayString = "Esc";
+        var save = Command("Guardar", () => SaveModel(asNew: false), idle, Keys.Control | Keys.S,
+            "Guarda la configuración y las zonas en el modelo (Ctrl+S).");
+        save.Menu.Text = "Guardar modelo";
+        var saveAs = Command("Guardar como nuevo modelo…", () => SaveModel(asNew: true), idle);
+        var delete = Command("Eliminar modelo…", DeleteModel, () => idle() && _modelName is not null);
+        var anchor = Command("⚓ Marcar ancla", () => StartMarking(Marking.Origin), () => idle() && hasImage(),
+            tip: "Arrastra sobre algo que siempre esté y siempre igual: un conector, un componente, una serigrafía.");
+        var zone = Command("▭ Añadir zona", () => StartMarking(Marking.Area),
+            () => idle() && hasImage() && (_pendingOrigin is not null || _fiducial is not null),
+            tip: "Arrastra sobre la zona de un código. Repite para cada código.");
+        var clear = Command("Borrar zonas", ClearZones, () => idle() && (_fiducial is not null || _pendingOrigin is not null));
+        var import = Command("Importar receta (.receta)…", ImportRecipe, idle);
+        var settings = Command("⚙ Configuración", OpenSettings, idle, Keys.Control | Keys.Oemcomma,
+            "Esfuerzo, códigos a leer, solo zonas, registro… (Ctrl+,)");
+        settings.Menu.ShortcutKeyDisplayString = "Ctrl+,";
+        settings.Menu.Text = "Configuración…";
 
-        _scanAll.Text = "Escanear carpeta";
-        _scanAll.Width = 140;
-        _scanAll.Dock = DockStyle.Left;
-        _scanAll.Click += (_, _) => ToggleScan();
+        _useZones.CheckOnClick = true;
+        _useZones.Checked = true;
+        _useZones.ToolTipText = "Buscar solo en las zonas del modelo. Quítalo para comparar con la foto entera.";
+        _useZones.CheckedChanged += (_, _) => SetZonesOn(_useZones.Checked);
+        _useZonesMenu.CheckOnClick = true;
+        _useZonesMenu.Checked = true;
+        _useZonesMenu.CheckedChanged += (_, _) => SetZonesOn(_useZonesMenu.Checked);
+        _rules.Add((_useZones, () => _fiducial is not null));
+        _rules.Add((_useZonesMenu, () => _fiducial is not null));
 
-        _progress.Dock = DockStyle.Left;
-        _progress.Width = 220;
+        _showLadderMenu.CheckOnClick = true;
+        _showLadderMenu.Checked = _settings.ShowLadder;
+        _showLadderMenu.CheckedChanged += (_, _) => { _settings.ShowLadder = _showLadderMenu.Checked; TrySaveSettings(); };
 
-        _speed.DropDownStyle = ComboBoxStyle.DropDownList;
-        _speed.Items.AddRange(new object[] { "Ritmo: rapido", "Ritmo: normal", "Ritmo: lento" });
-        _speed.SelectedIndex = 1;
-        _speed.Width = 115;
-        _speed.Dock = DockStyle.Left;
+        // --- menu ---
+        var menu = new MenuStrip();
+        menu.Items.Add(MenuOf("Archivo", open.Menu, openFiles.Menu, new ToolStripSeparator(), Item("Salir", Close)));
+        menu.Items.Add(MenuOf("Inspección", inspect.Menu, scanAll.Menu, stop.Menu));
+        menu.Items.Add(MenuOf("Modelo", save.Menu, saveAs.Menu, delete.Menu, new ToolStripSeparator(),
+            anchor.Menu, zone.Menu, clear.Menu, _useZonesMenu, new ToolStripSeparator(),
+            import.Menu, Item("Abrir carpeta de modelos", () => OpenInExplorer(_settings.ModelsFolder))));
+        menu.Items.Add(MenuOf("Ver", Item("Reiniciar zoom", ResetView, Keys.Control | Keys.D0), _showLadderMenu,
+            new ToolStripSeparator(), Item("Abrir carpeta de registros", () => OpenInExplorer(_settings.LogFolder))));
+        menu.Items.Add(MenuOf("Herramientas", settings.Menu));
+        menu.Items.Add(MenuOf("Ayuda", Item("Cómo se usa", ShowHelp, Keys.F1)));
+        MainMenuStrip = menu;
 
-        // Cuantos codigos se esperan: en cuanto los junta, para.
-        _maxCodes.Minimum = 1;
-        _maxCodes.Maximum = 20;
-        _maxCodes.Value = 2;            // SERIAL + TRAZA por placa
-        _maxCodes.Width = 45;
-        _maxCodes.Dock = DockStyle.Left;
-        _maxCodes.ValueChanged += (_, _) => ShowSelected();
-        var maxLabel = new Label { Text = "Codigos a leer:", Dock = DockStyle.Left, Width = 90, TextAlign = ContentAlignment.MiddleRight };
+        // --- barra de herramientas ---
+        _models.DropDownStyle = ComboBoxStyle.DropDownList;
+        _models.AutoSize = false;
+        _models.Width = 220;
+        _models.ToolTipText = "Modelo de placa: zonas donde están los códigos + cómo leerlos.";
+        _models.SelectedIndexChanged += (_, _) => ModelPicked();
+        _rules.Add((_models, idle));
 
-        var bar = new Panel { Dock = DockStyle.Top, Height = 32 };
-        // Dock=Left apila en orden inverso al de inserción.
-        bar.Controls.AddRange(new Control[] { _progress, _scanAll, _speed, _maxCodes, maxLabel, _effort, open });
+        inspect.Button.Font = new Font(Font, FontStyle.Bold);
+        settings.Button.Alignment = ToolStripItemAlignment.Right;
+        var tools = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(6, 3, 6, 3) };
+        tools.Items.AddRange(new ToolStripItem[]
+        {
+            open.Button, new ToolStripSeparator(),
+            new ToolStripLabel("Modelo:"), _models, save.Button, new ToolStripSeparator(),
+            inspect.Button, scanAll.Button, stop.Button, new ToolStripSeparator(),
+            anchor.Button, zone.Button, clear.Button, _useZones,
+            settings.Button,
+        });
 
-        // --- receta: origen + area relativa ---
-        _markOrigin.Text = "1. Marcar origen";
-        _markOrigin.Width = 120;
-        _markOrigin.Dock = DockStyle.Left;
-        _markOrigin.Click += (_, _) => StartMarking(Marking.Origin);
+        // --- barra de estado ---
+        _status.Spring = true;
+        _status.TextAlign = ContentAlignment.MiddleLeft;
+        _progress.Size = new Size(200, 16);
+        _progress.Visible = false;
+        var statusStrip = new StatusStrip();
+        statusStrip.Items.AddRange(new ToolStripItem[] { _status, _progress, _modelInfo });
 
-        _markArea.Text = "2. Anadir area";
-        _markArea.Width = 110;
-        _markArea.Dock = DockStyle.Left;
-        _markArea.Enabled = false;
-        _markArea.Click += (_, _) => StartMarking(Marking.Area);
+        // --- lista de fotos ---
+        _files.View = View.Details;
+        _files.FullRowSelect = true;
+        _files.HideSelection = false;
+        _files.Dock = DockStyle.Fill;
+        _files.Columns.Add("Archivo", 220);
+        _files.Columns.Add("Resultado", 80);
+        _files.Columns.Add("Códigos", 220);
+        _files.Columns.Add("ms", 55, HorizontalAlignment.Right);
+        _files.SelectedIndexChanged += (_, _) => ShowSelected();
+        _files.DoubleClick += (_, _) => InspectCurrent();
+        _files.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                InspectCurrent();
+                e.Handled = e.SuppressKeyPress = true;
+            }
+        };
 
-        _clearAreas.Text = "Limpiar";
-        _clearAreas.Width = 70;
-        _clearAreas.Dock = DockStyle.Left;
-        _clearAreas.Click += (_, _) => ResetRecipe();
+        // --- resultado ---
+        _verdict.Dock = DockStyle.Top;
+        _verdict.Height = 52;
+        _verdict.TextAlign = ContentAlignment.MiddleCenter;
+        _verdict.Font = new Font(Font.FontFamily, 15f, FontStyle.Bold);
+        _detail.Dock = DockStyle.Fill;
+        _detail.Multiline = true;
+        _detail.ReadOnly = true;
+        _detail.BackColor = Color.White;
+        _detail.ScrollBars = ScrollBars.Vertical;
+        _detail.Font = new Font("Consolas", 10f);
 
-        _useRecipe.Text = "Usar receta";
-        _useRecipe.Width = 95;
-        _useRecipe.Dock = DockStyle.Left;
-        _useRecipe.Checked = true;
-        _useRecipe.Enabled = false;
-        _useRecipe.CheckedChanged += (_, _) => ShowSelected();
-
-        _saveRecipe.Text = "Guardar";
-        _saveRecipe.Width = 75;
-        _saveRecipe.Dock = DockStyle.Left;
-        _saveRecipe.Enabled = false;
-        _saveRecipe.Click += (_, _) => SaveRecipe();
-
-        _loadRecipe.Text = "Cargar";
-        _loadRecipe.Width = 75;
-        _loadRecipe.Dock = DockStyle.Left;
-        _loadRecipe.Click += (_, _) => LoadRecipe();
-
-        // Sin esto, si el ancla falla o la zona no da nada, se busca en toda la
-        // imagen — que sube la tasa pero confunde al ajustar la receta.
-        _strict.Text = "Solo dentro de las zonas";
-        _strict.Width = 165;
-        _strict.Dock = DockStyle.Left;
-        _strict.CheckedChanged += (_, _) => ShowSelected();
-
-        var recipeBar = new Panel { Dock = DockStyle.Top, Height = 32 };
-        recipeBar.Controls.AddRange(new Control[] { _loadRecipe, _saveRecipe, _strict, _useRecipe, _resetZoom, _stop, _clearAreas, _markArea, _markOrigin });
-
-        _resetZoom.Text = "Reiniciar zoom";
-        _resetZoom.Width = 110;
-        _resetZoom.Dock = DockStyle.Left;
-        _resetZoom.Click += (_, _) => ResetView();
-
-        _stop.Text = "Detener escalera";
-        _stop.Width = 120;
-        _stop.Dock = DockStyle.Left;
-        _stop.Enabled = false;
-        _stop.Click += (_, _) => StopLadder("escalera detenida");
-
+        // --- vista ---
+        _preview.Dock = DockStyle.Fill;
+        _preview.BackColor = Color.FromArgb(30, 30, 30);
         _preview.MouseDown += PreviewMouseDown;
         _preview.MouseMove += PreviewMouseMove;
         _preview.MouseUp += PreviewMouseUp;
@@ -173,120 +212,1156 @@ public class MainForm : Form
         _preview.MouseDoubleClick += (_, _) => ResetView();
         _preview.Resize += (_, _) => _preview.Invalidate();
 
-        _files.View = View.Details;
-        _files.FullRowSelect = true;
-        _files.HideSelection = false;
-        _files.Dock = DockStyle.Fill;
-        _files.Columns.Add("Archivo", 260);
-        _files.Columns.Add("Lectura", 230);
-        _files.Columns.Add("Variante", 150);
-        _files.Columns.Add("ms", 55);
-        _files.SelectedIndexChanged += (_, _) => ShowSelected();
-
-        _preview.Dock = DockStyle.Fill;
-        _preview.SizeMode = PictureBoxSizeMode.Zoom;
-        _preview.BackColor = Color.FromArgb(30, 30, 30);
-
+        // --- escalera ---
         _steps.Dock = DockStyle.Fill;
         _steps.AutoScroll = true;
         _steps.BackColor = Color.FromArgb(24, 24, 24);
         _steps.WrapContents = true;
+        _stepsHeader.Dock = DockStyle.Top;
+        _stepsHeader.Height = 22;
+        _stepsHeader.TextAlign = ContentAlignment.MiddleLeft;
+        _stepsHeader.Text = StepsTitle;
 
-        _detail.Dock = DockStyle.Fill;
-        _detail.Multiline = true;
-        _detail.ReadOnly = true;
-        _detail.ScrollBars = ScrollBars.Vertical;
-        _detail.Font = new Font(FontFamily.GenericMonospace, 8.5f);
-
-        _status.Dock = DockStyle.Bottom;
-        _status.Height = 22;
-        _status.Text = "Abre una carpeta con imagenes.";
-
-        // Minimos para que arrastrar un separador no colapse un panel y parezca
-        // que la ventana se rompio.
-        // Ni SplitterDistance ni los MinSize se fijan aqui: los setters validan
-        // contra el tamaño actual, que todavia es el de por defecto (150 px), y
-        // lanzan. Todo eso va en Shown, cuando la ventana ya mide lo que mide.
-        var right = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal };
-        right.Panel1.Controls.Add(_preview);
-        right.Panel2.Controls.Add(_steps);
-        right.Panel2.Controls.Add(new Label { Dock = DockStyle.Top, Height = 20, Text = "  Escalera de restauracion — verde = esta variante lo leyo" });
-
+        // Ni SplitterDistance ni los MinSize se fijan aqui: los setters validan contra
+        // el tamaño por defecto (150 px) y lanzan. Van en Shown.
         var left = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal };
         left.Panel1.Controls.Add(_files);
         left.Panel2.Controls.Add(_detail);
-
+        left.Panel2.Controls.Add(_verdict);
+        var right = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal };
+        right.Panel1.Controls.Add(_preview);
+        right.Panel2.Controls.Add(_steps);
+        right.Panel2.Controls.Add(_stepsHeader);
         var main = new SplitContainer { Dock = DockStyle.Fill };
         main.Panel1.Controls.Add(left);
         main.Panel2.Controls.Add(right);
 
+        // Dock: lo ultimo que se agrega queda por fuera.
         Controls.Add(main);
-        Controls.Add(_status);
-        Controls.Add(recipeBar);
-        Controls.Add(bar);
+        Controls.Add(tools);
+        Controls.Add(menu);
+        Controls.Add(statusStrip);
 
-        // Los SplitContainer ignoran SplitterDistance hasta tener tamaño real.
-        Shown += (_, _) =>
+        // Arrastrar una carpeta o fotos sobre la ventana las abre.
+        foreach (Control target in new Control[] { this, _files, _preview })
         {
-            // Reparto inicial + minimos para que arrastrar un separador no colapse
-            // un panel. Si la ventana viniera muy chica los setters lanzan: mejor
-            // un reparto feo que una ventana que no abre.
+            target.AllowDrop = true;
+            target.DragEnter += (_, e) =>
+                e.Effect = _scan is null && e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
+            target.DragDrop += (_, e) => DropFiles(e);
+        }
+
+        KeyDown += (_, e) =>
+        {
+            if (e.KeyCode != Keys.Escape)
+                return;
+            if (_marking != Marking.None)
+                CancelMarking("Marcado cancelado.");
+            else
+                StopAll();
+            e.Handled = true;
+        };
+
+        Shown += async (_, _) =>
+        {
             try
             {
-                main.SplitterDistance = 560;
-                left.SplitterDistance = 520;
-                right.SplitterDistance = 420;
-                main.Panel1MinSize = 260; main.Panel2MinSize = 320;
-                left.Panel1MinSize = 180; left.Panel2MinSize = 100;
-                right.Panel1MinSize = 200; right.Panel2MinSize = 160;
+                main.SplitterDistance = 600;
+                left.SplitterDistance = 470;
+                right.SplitterDistance = 480;
+                main.Panel1MinSize = 300; main.Panel2MinSize = 320;
+                left.Panel1MinSize = 160; left.Panel2MinSize = 120;
+                right.Panel1MinSize = 200; right.Panel2MinSize = 120;
             }
             catch (InvalidOperationException) { }
             catch (ArgumentException) { }
+
+            ReloadModels(_settings.LastModel);
+            if (_models.SelectedIndex > 0)
+                LoadModel((string)_models.SelectedItem!);
+
+            string? start = folder ?? (_settings.ReopenLastFolder ? _settings.LastFolder : null);
+            if (start is not null)
+                await LoadFolder(start);
+            else
+                _status.Text = "Abre una carpeta (Ctrl+O) o arrastra fotos a la ventana. F1 = ayuda.";
+            RefreshUi();
+        };
+
+        ShowRun(null);
+        RefreshUi();
+    }
+
+    // ================= comandos, menu y estado de la interfaz =================
+
+    private (ToolStripMenuItem Menu, ToolStripButton Button) Command(
+        string text, Action run, Func<bool> when, Keys keys = Keys.None, string? tip = null)
+    {
+        var menu = new ToolStripMenuItem(text, null, (_, _) => run()) { ShortcutKeys = keys };
+        string shortcut = keys == Keys.None ? "" : $" ({new KeysConverter().ConvertToString(keys)})";
+        var button = new ToolStripButton(text, null, (_, _) => run()) { ToolTipText = tip ?? text + shortcut };
+        _rules.Add((menu, when));
+        _rules.Add((button, when));
+        return (menu, button);
+    }
+
+    private static ToolStripMenuItem MenuOf(string text, params ToolStripItem[] items)
+    {
+        var menu = new ToolStripMenuItem(text);
+        menu.DropDownItems.AddRange(items);
+        return menu;
+    }
+
+    private static ToolStripMenuItem Item(string text, Action run, Keys keys = Keys.None) =>
+        new(text, null, (_, _) => run()) { ShortcutKeys = keys };
+
+    /// <summary>Habilita cada accion segun el estado, y pone titulo y resumen del modelo.</summary>
+    private void RefreshUi()
+    {
+        if (IsDisposed)
+            return;
+        foreach (var (item, when) in _rules)
+            item.Enabled = when();
+        Text = $"Inspector Data Matrix — {_modelName ?? "sin modelo"}{(_dirty ? " *" : "")}";
+        string zones = _fiducial is not null ? $"{_fiducial.SearchAreas.Count} zona(s)"
+            : _pendingOrigin is not null ? "ancla sin zonas" : "sin zonas";
+        _modelInfo.Text = $"{_model.Effort} · {_model.MaxCodes} código(s)"
+            + (_model.OnlyZones ? " · solo zonas" : "")
+            + (_model.OnlyKnownFormats ? " · solo SERIAL/TRAZA" : "")
+            + $" · {zones}";
+    }
+
+    private void ShowHelp() => MessageBox.Show(this,
+        "Inspeccionar\n" +
+        "  1. Abre una carpeta (Ctrl+O) o arrastra fotos a la ventana.\n" +
+        "  2. Elige arriba el modelo de la placa (o trabaja sin modelo).\n" +
+        "  3. Selecciona una foto y pulsa ▶ Inspeccionar (F5, Enter o doble clic).\n" +
+        "  4. ▶▶ Inspeccionar carpeta (F6) lee todas y las anota en el registro.\n\n" +
+        "Crear un modelo\n" +
+        "  1. Abre una foto de referencia.\n" +
+        "  2. ⚓ Marcar ancla: arrastra sobre algo que siempre esté igual.\n" +
+        "  3. ▭ Añadir zona: arrastra sobre cada código.\n" +
+        "  4. ⚙ Configuración: esfuerzo, códigos a leer, solo zonas.\n" +
+        "  5. Guardar (Ctrl+S) y ponle nombre, p. ej. el número de parte.\n\n" +
+        "Vista: rueda = zoom · arrastrar o botón derecho = mover · doble clic = reiniciar.\n" +
+        "Esc = detener, o cancelar el marcado.\n\n" +
+        "Resultado: OK = todos los códigos esperados · PARCIAL = algunos · NG = ninguno.",
+        "Cómo se usa", MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+    private void OpenInExplorer(string folder)
+    {
+        try
+        {
+            Directory.CreateDirectory(folder);
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{folder}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            _status.Text = $"No se pudo abrir {folder}: {ex.Message}";
+        }
+    }
+
+    private void TrySaveSettings()
+    {
+        try { _settings.Save(); }
+        catch (Exception ex) { _status.Text = $"No se pudieron guardar las preferencias: {ex.Message}"; }
+    }
+
+    // ================= configuracion =================
+
+    private void OpenSettings()
+    {
+        var model = AppSettings.Clone(_model);
+        var app = AppSettings.Clone(_settings);
+
+        using var dialog = new Form
+        {
+            Text = "Configuración",
+            Size = new Size(620, 560),
+            MinimumSize = new Size(460, 400),
+            StartPosition = FormStartPosition.CenterParent,
+            MinimizeBox = false,
+            MaximizeBox = false,
+            ShowInTaskbar = false,
+        };
+        var tabs = new TabControl { Dock = DockStyle.Fill };
+        tabs.TabPages.Add(SettingsPage($"Modelo: {_modelName ?? "sin modelo"}", model));
+        tabs.TabPages.Add(SettingsPage("General", app));
+        var ok = new Button { Text = "Aceptar", DialogResult = DialogResult.OK, AutoSize = true };
+        var cancel = new Button { Text = "Cancelar", DialogResult = DialogResult.Cancel, AutoSize = true };
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, AutoSize = true, Padding = new Padding(6) };
+        buttons.Controls.AddRange(new Control[] { cancel, ok });
+        var hint = new Label
+        {
+            Dock = DockStyle.Bottom, AutoSize = false, Height = 36, Padding = new Padding(8, 4, 8, 0),
+            Text = "Lo de \"Modelo\" se guarda con el modelo (Ctrl+S). Lo de \"General\" vale para todos y se guarda solo.",
+        };
+        dialog.Controls.Add(tabs);
+        dialog.Controls.Add(hint);
+        dialog.Controls.Add(buttons);
+        dialog.AcceptButton = ok;
+        dialog.CancelButton = cancel;
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+
+        if (JsonSerializer.Serialize(model, AppSettings.Json) != JsonSerializer.Serialize(_model, AppSettings.Json))
+        {
+            _model = model;
+            _dirty = true;
+            InvalidateRuns();   // lo leido con la config anterior ya no vale
+        }
+        bool modelsMoved = !string.Equals(app.ModelsFolder, _settings.ModelsFolder, StringComparison.OrdinalIgnoreCase);
+        _settings = app;
+        _showLadderMenu.Checked = _settings.ShowLadder;
+        TrySaveSettings();
+        if (modelsMoved)
+            ReloadModels(_modelName);
+        RefreshUi();
+    }
+
+    private static TabPage SettingsPage(string title, object target)
+    {
+        var page = new TabPage(title);
+        page.Controls.Add(new PropertyGrid
+        {
+            Dock = DockStyle.Fill,
+            SelectedObject = target,
+            ToolbarVisible = false,
+            PropertySort = PropertySort.Categorized,
+            HelpVisible = true,
+        });
+        return page;
+    }
+
+    // ================= modelos =================
+
+    private void ReloadModels(string? select)
+    {
+        _switchingModel = true;
+        try
+        {
+            _models.Items.Clear();
+            _models.Items.Add(NoModel);
+            try
+            {
+                foreach (string name in ModelStore.Names(_settings.ModelsFolder))
+                    _models.Items.Add(name);
+            }
+            catch (Exception ex)
+            {
+                _status.Text = $"No se pudo leer la carpeta de modelos: {ex.Message}";
+            }
+            int index = select is null ? 0 : _models.Items.IndexOf(select);
+            _models.SelectedIndex = Math.Max(0, index);
+        }
+        finally
+        {
+            _switchingModel = false;
+        }
+    }
+
+    private void ModelPicked()
+    {
+        if (_switchingModel)
+            return;
+        string? picked = _models.SelectedItem is string s && s != NoModel ? s : null;
+        if (picked == _modelName)
+            return;
+        if (!ConfirmDiscard())
+        {
+            ReloadModels(_modelName);   // volver a dejar elegido el que estaba
+            return;
+        }
+        if (picked is null)
+            SetModel(null, new ModelConfig(), null);
+        else
+            LoadModel(picked);
+    }
+
+    private void LoadModel(string name)
+    {
+        try
+        {
+            var (config, zones) = ModelStore.Load(_settings.ModelsFolder, name);
+            SetModel(name, config, zones);
+            _status.Text = $"Modelo \"{name}\": {(zones is null ? "sin zonas, se busca en toda la foto" : $"{zones.SearchAreas.Count} zona(s)")}.";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"No se pudo abrir el modelo \"{name}\":\n{ex.Message}", "Modelo",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            ReloadModels(_modelName);
+        }
+    }
+
+    private void SetModel(string? name, ModelConfig config, Fiducial? zones)
+    {
+        _modelName = name;
+        _model = config;
+        _pendingOrigin = null;
+        ReplaceZones(zones);
+        _dirty = false;
+        _settings.LastModel = name;
+        RefreshUi();
+    }
+
+    /// <summary>Si hay cambios sin guardar, pregunta. false = el usuario cancelo.</summary>
+    private bool ConfirmDiscard()
+    {
+        if (!_dirty)
+            return true;
+        var answer = MessageBox.Show(this,
+            $"El modelo \"{_modelName ?? "sin modelo"}\" tiene cambios sin guardar.\n¿Guardarlos?",
+            "Cambios sin guardar", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning);
+        return answer switch
+        {
+            DialogResult.Yes => SaveModel(asNew: false),
+            DialogResult.No => true,
+            _ => false,
         };
     }
 
-    private ReaderOptions Options(IReadOnlyList<Rect>? rois = null) => new()
+    private bool SaveModel(bool asNew)
     {
-        Effort = (Effort)_effort.SelectedItem!,
-        MaxCodes = (int)_maxCodes.Value,
-        RequirePatternMatch = false,   // inspeccionando interesa ver TODO lo que hay
+        string? name = _modelName;
+        if (asNew || name is null)
+        {
+            string suggestion = name ?? (_currentPath is null ? "" : Path.GetFileNameWithoutExtension(_currentPath).Split('_')[0]);
+            name = Prompt(asNew ? "Guardar como nuevo modelo" : "Guardar modelo",
+                "Nombre del modelo (p. ej. el número de parte):", suggestion);
+            if (name is null)
+                return false;
+            if (!ModelStore.IsValidName(name))
+            {
+                MessageBox.Show(this, "Ese nombre no sirve como nombre de carpeta.", "Modelo", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            bool exists = ModelStore.Names(_settings.ModelsFolder).Contains(name, StringComparer.OrdinalIgnoreCase);
+            if (exists && name != _modelName && MessageBox.Show(this, $"Ya existe el modelo \"{name}\". ¿Reemplazarlo?",
+                    "Modelo", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return false;
+        }
+
+        try
+        {
+            ModelStore.Save(_settings.ModelsFolder, name, _model, _fiducial);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"No se pudo guardar el modelo:\n{ex.Message}", "Modelo", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
+        }
+        _modelName = name;
+        _dirty = false;
+        _settings.LastModel = name;
+        ReloadModels(name);
+        _status.Text = $"Modelo \"{name}\" guardado en {_settings.ModelsFolder}."
+            + (_pendingOrigin is not null && _fiducial is null ? " Ojo: el ancla sin zonas no se guarda." : "");
+        RefreshUi();
+        return true;
+    }
+
+    private void DeleteModel()
+    {
+        if (_modelName is null)
+            return;
+        if (MessageBox.Show(this, $"¿Eliminar el modelo \"{_modelName}\"?\nSe borra su carpeta, con la configuración y las zonas.",
+                "Eliminar modelo", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
+        try
+        {
+            ModelStore.Delete(_settings.ModelsFolder, _modelName);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"No se pudo eliminar:\n{ex.Message}", "Modelo", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+        string gone = _modelName;
+        SetModel(null, new ModelConfig(), null);
+        ReloadModels(null);
+        _status.Text = $"Modelo \"{gone}\" eliminado.";
+    }
+
+    private void ImportRecipe()
+    {
+        using var dialog = new OpenFileDialog { Filter = "Receta (*.receta)|*.receta", Title = "Importar zonas de una receta" };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+        try
+        {
+            _pendingOrigin = null;
+            ReplaceZones(Fiducial.Load(dialog.FileName));
+            _dirty = true;
+            _status.Text = $"Zonas importadas: {_fiducial!.SearchAreas.Count}. Guarda el modelo (Ctrl+S) para conservarlas.";
+            RefreshUi();
+        }
+        catch (Exception ex)
+        {
+            _status.Text = $"No se pudo importar: {ex.Message}";
+        }
+    }
+
+    private void ClearZones()
+    {
+        _pendingOrigin = null;
+        ReplaceZones(null);
+        _dirty = true;
+        _status.Text = "Zonas borradas: se busca en toda la foto.";
+        RefreshUi();
+    }
+
+    /// <summary>
+    /// Cambia las zonas. Liberar la anterior es seguro: mientras se escanea una
+    /// carpeta (el unico otro hilo que la usa) todo lo que llega aqui esta desactivado.
+    /// </summary>
+    private void ReplaceZones(Fiducial? zones)
+    {
+        if (!ReferenceEquals(zones, _fiducial))
+            _fiducial?.Dispose();
+        _fiducial = zones;
+        UpdateOverlay();
+        InvalidateRuns();
+    }
+
+    private void SetZonesOn(bool on)
+    {
+        if (on == _zonesOn)
+            return;
+        _zonesOn = on;
+        _useZones.Checked = on;
+        _useZonesMenu.Checked = on;
+        UpdateOverlay();
+        InvalidateRuns();
+        RefreshUi();
+    }
+
+    /// <summary>Ancla y zonas en la foto actual. Se calcula una vez, no en cada repintado.</summary>
+    private void UpdateOverlay()
+    {
+        _anchorBox = null;
+        _zoneBoxes = Array.Empty<Rect>();
+        if (_fiducial is not null && _zonesOn && _currentImage is not null)
+        {
+            _anchorBox = _fiducial.LocateAnchor(_currentImage);
+            _zoneBoxes = _fiducial.Locate(_currentImage, out _);
+        }
+        _preview.Invalidate();
+    }
+
+    private string? Prompt(string title, string label, string value)
+    {
+        using var form = new Form
+        {
+            Text = title,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MinimizeBox = false,
+            MaximizeBox = false,
+            ShowInTaskbar = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+        };
+        var text = new TextBox { Text = value, Width = 380 };
+        var ok = new Button { Text = "Aceptar", DialogResult = DialogResult.OK, AutoSize = true };
+        var cancel = new Button { Text = "Cancelar", DialogResult = DialogResult.Cancel, AutoSize = true };
+        var buttons = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, AutoSize = true, Dock = DockStyle.Fill };
+        buttons.Controls.AddRange(new Control[] { cancel, ok });
+        var layout = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, Padding = new Padding(12) };
+        layout.Controls.Add(new Label { Text = label, AutoSize = true });
+        layout.Controls.Add(text);
+        layout.Controls.Add(buttons);
+        form.Controls.Add(layout);
+        form.AcceptButton = ok;
+        form.CancelButton = cancel;
+        return form.ShowDialog(this) == DialogResult.OK ? text.Text.Trim() : null;
+    }
+
+    // ================= fotos =================
+
+    private async void PickFolder()
+    {
+        using var dialog = new FolderBrowserDialog { Description = "Carpeta con fotos (busca también en subcarpetas)" };
+        if (_settings.LastFolder is not null)
+            dialog.InitialDirectory = _settings.LastFolder;
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+            await LoadFolder(dialog.SelectedPath);
+    }
+
+    private void PickFiles()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Multiselect = true,
+            Title = "Abrir fotos",
+            Filter = "Imágenes|*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff|Todos|*.*",
+        };
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+            ShowFiles(dialog.FileNames.ToList(), $"{dialog.FileNames.Length} foto(s) elegidas");
+    }
+
+    private async void DropFiles(DragEventArgs e)
+    {
+        if (_scan is not null || e.Data?.GetData(DataFormats.FileDrop) is not string[] dropped || dropped.Length == 0)
+            return;
+        if (dropped.Length == 1 && Directory.Exists(dropped[0]))
+            await LoadFolder(dropped[0]);
+        else
+            ShowFiles(dropped.Where(f => File.Exists(f) && IsImage(f)).ToList(), "lo arrastrado");
+    }
+
+    /// <summary>Busca en otro hilo: una carpeta de red lenta no congela la ventana.</summary>
+    private async Task LoadFolder(string folder)
+    {
+        _status.Text = $"Buscando fotos en {folder}…";
+        List<string>? found;
+        try
+        {
+            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
+            found = await Task.Run(() => Directory.Exists(folder)
+                ? Directory.EnumerateFiles(folder, "*.*", options).Where(IsImage).Order(StringComparer.OrdinalIgnoreCase).ToList()
+                : null);
+        }
+        catch (Exception ex)
+        {
+            _status.Text = $"No se pudo leer {folder}: {ex.Message}";
+            return;
+        }
+        if (found is null)
+        {
+            _status.Text = $"La carpeta {folder} no existe o no está disponible.";
+            return;
+        }
+        _settings.LastFolder = folder;
+        ShowFiles(found, folder);
+    }
+
+    private void ShowFiles(List<string> paths, string label)
+    {
+        StopLadder();
+        ++_ticket;
+        _files.BeginUpdate();
+        _files.Items.Clear();
+        _rows.Clear();
+        _runs.Clear();
+        foreach (string path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var item = new ListViewItem(new[] { Path.GetFileName(path), "", "", "" }) { Tag = path, ToolTipText = path };
+            _rows[path] = item;
+            _files.Items.Add(item);
+        }
+        _files.EndUpdate();
+
+        _currentPath = null;
+        _currentImage?.Dispose();
+        _currentImage = null;
+        UpdateOverlay();
+        ShowRun(null);
+        ClearSteps();
+        _status.Text = paths.Count == 0
+            ? $"No hay fotos en {label}."
+            : $"{paths.Count} foto(s) en {label}. Selecciona una y pulsa ▶ Inspeccionar (F5), o ▶▶ Inspeccionar carpeta (F6).";
+        RefreshUi();
+    }
+
+    private static bool IsImage(string path)
+    {
+        string e = Path.GetExtension(path).ToLowerInvariant();
+        return e is ".jpg" or ".jpeg" or ".png" or ".bmp" or ".tif" or ".tiff";
+    }
+
+    /// <summary>
+    /// Muestra la foto seleccionada. NO la lee: leer es explicito (F5). Si ya se
+    /// inspecciono con la config actual, enseña ese resultado.
+    /// </summary>
+    private async void ShowSelected()
+    {
+        if (_files.SelectedItems.Count == 0)
+            return;
+        string path = (string)_files.SelectedItems[0].Tag!;
+        int ticket = ++_ticket;
+        StopLadder();
+        _status.Text = $"Abriendo {Path.GetFileName(path)}…";
+        try
+        {
+            var image = await Task.Run(() => Cv2.ImDecode(File.ReadAllBytes(path), ImreadModes.Color));
+            if (ticket != _ticket || image.Empty())
+            {
+                bool empty = image.Empty();
+                image.Dispose();
+                if (empty && ticket == _ticket)
+                    _status.Text = $"No se pudo abrir {Path.GetFileName(path)}: no es una imagen válida.";
+                return;
+            }
+
+            _currentImage?.Dispose();
+            _currentImage = image;
+            _currentPath = path;
+            ClearSteps();
+            _stepsHeader.Text = StepsTitle;
+            UpdateOverlay();
+            var run = _runs.GetValueOrDefault(path);
+            ShowRun(run);
+            _status.Text = run is null
+                ? $"{Path.GetFileName(path)} — {image.Width}×{image.Height}. Pulsa ▶ Inspeccionar (F5)."
+                : $"{Path.GetFileName(path)} — {run.Verdict} (de la inspección anterior). F5 para repetirla con la escalera.";
+            RefreshUi();
+        }
+        catch (Exception ex)
+        {
+            if (ticket == _ticket)
+                _status.Text = $"No se pudo abrir {Path.GetFileName(path)}: {ex.Message}";
+        }
+    }
+
+    // ================= inspeccion =================
+
+    private static ReaderOptions ReaderFor(ModelConfig model, IReadOnlyList<Rect>? rois) => new()
+    {
+        Effort = model.Effort,
+        MaxCodes = model.MaxCodes,
+        RequirePatternMatch = model.OnlyKnownFormats,
         Rois = rois ?? Array.Empty<Rect>(),
-        RoiFallback = !_strict.Checked,
+        RoiFallback = !model.OnlyZones,
     };
 
-    // ---------- receta: marcar origen y area con el raton ----------
+    /// <summary>Zonas para esta foto segun el modelo activo. Solo en el hilo de UI.</summary>
+    private IReadOnlyList<Rect>? ZoneRois(Mat image, out string note)
+    {
+        note = "";
+        if (_fiducial is null || !_zonesOn)
+            return null;
+        return Zones(_fiducial, _model, image, out note);
+    }
+
+    /// <summary>Busca el ancla y devuelve las zonas. Sin ancla y con "solo zonas", una zona vacia: no se lee nada.</summary>
+    private static IReadOnlyList<Rect>? Zones(Fiducial fiducial, ModelConfig model, Mat image, out string note)
+    {
+        var areas = fiducial.Locate(image, out double score);
+        if (areas.Count > 0)
+        {
+            note = $"ancla {score:0.00} — {areas.Count} zona(s)";
+            return areas;
+        }
+        note = $"ANCLA NO ENCONTRADA (correlación {score:0.00} < {fiducial.MinScore:0.00}) — "
+            + (model.OnlyZones ? "con \"solo zonas\" no se lee nada" : "se busca en toda la foto");
+        return model.OnlyZones ? new[] { new Rect(0, 0, 1, 1) } : null;
+    }
+
+    /// <summary>Lee una foto y la anota en el registro. Corre fuera del hilo de UI.</summary>
+    private static (Run Run, string? LogError) Execute(Mat image, ReaderOptions options, string note,
+        string? model, string path, string? logFolder, string mode)
+    {
+        using var reader = new DataMatrixReader(options);
+        var watch = Stopwatch.StartNew();
+        var results = reader.Read(image);
+        var run = new Run(results, reader.LastStage, watch.ElapsedMilliseconds, note, options.MaxCodes);
+        if (logFolder is null)
+            return (run, null);
+        try
+        {
+            ReadLog.Append(logFolder, model, path, results, options.MaxCodes, reader.LastStage, run.Ms, mode);
+            return (run, null);
+        }
+        catch (Exception ex)
+        {
+            return (run, $"No se pudo escribir el registro en {logFolder}: {ex.Message}");
+        }
+    }
+
+    private string? LogTarget() => _settings.LogEnabled ? _settings.LogFolder : null;
+
+    private async void InspectCurrent()
+    {
+        if (_currentImage is null || _currentPath is null)
+        {
+            _status.Text = "Selecciona primero una foto.";
+            return;
+        }
+        int ticket = ++_ticket;
+        StopLadder();
+        CancelMarking(null);
+        string path = _currentPath;
+        var image = _currentImage.Clone();   // la seleccion puede cambiar mientras se lee
+        var options = ReaderFor(_model, ZoneRois(image, out string note));
+        string? model = _modelName;
+        string? log = LogTarget();
+        SetVerdict(null, busy: true);
+        _status.Text = $"Inspeccionando {Path.GetFileName(path)}…";
+        try
+        {
+            var (run, logError) = await Task.Run(() => Execute(image, options, note, model, path, log, "foto"));
+            if (ticket != _ticket)
+                return;
+            Record(path, run);
+            ShowRun(run);
+            _status.Text = logError
+                ?? $"{Path.GetFileName(path)}: {run.Verdict} — {run.Results.Count}/{run.Expected} código(s) en {run.Ms} ms"
+                   + (log is null ? "" : " · anotado en el registro");
+            if (_settings.ShowLadder)
+                ShowLadderLive(image, options);
+            else
+                _stepsHeader.Text = "  Escalera desactivada (Ver › Mostrar escalera al inspeccionar).";
+        }
+        catch (Exception ex)
+        {
+            if (ticket == _ticket)
+            {
+                SetVerdict(null);
+                _status.Text = $"Error al inspeccionar: {ex.Message}";
+            }
+        }
+        finally
+        {
+            image.Dispose();   // la escalera trabaja con su propia copia
+            RefreshUi();
+        }
+    }
+
+    private void Record(string path, Run run)
+    {
+        _runs[path] = run;
+        if (_rows.TryGetValue(path, out var row))
+            PaintRow(row, run);
+    }
+
+    private static void PaintRow(ListViewItem row, Run? run)
+    {
+        row.SubItems[1].Text = run?.Verdict ?? "";
+        row.SubItems[2].Text = run is null ? ""
+            : run.Results.Count > 0 ? string.Join(" | ", run.Results.Select(r => r.Text))
+            : run.Stage.StartsWith("ERROR") ? run.Stage : "—";
+        row.SubItems[3].Text = run?.Ms.ToString() ?? "";
+        row.BackColor = run?.Verdict switch
+        {
+            "OK" => Color.FromArgb(225, 245, 225),
+            "PARCIAL" => Color.FromArgb(255, 243, 205),
+            "NG" => Color.FromArgb(250, 225, 225),
+            _ => SystemColors.Window,
+        };
+    }
+
+    /// <summary>Lo leido con la config o las zonas anteriores ya no vale: se borra.</summary>
+    private void InvalidateRuns()
+    {
+        if (_runs.Count > 0)
+        {
+            _runs.Clear();
+            _files.BeginUpdate();
+            foreach (var row in _rows.Values)
+                PaintRow(row, null);
+            _files.EndUpdate();
+        }
+        ClearSteps();
+        _stepsHeader.Text = StepsTitle;
+        ShowRun(null);
+    }
+
+    /// <summary>Foto (anotada si hay resultado), veredicto y detalle.</summary>
+    private void ShowRun(Run? run)
+    {
+        _shown?.Dispose();
+        _shown = _currentImage is null ? null
+            : run is null ? BitmapConverter.ToBitmap(_currentImage)
+            : Annotate(_currentImage, run.Results);
+        ClampPan();
+        _preview.Invalidate();
+        SetVerdict(run);
+
+        if (_currentImage is null || _currentPath is null)
+        {
+            _detail.Text = "";
+            return;
+        }
+        var lines = new List<string>
+        {
+            $"{Path.GetFileName(_currentPath)}   {_currentImage.Width}×{_currentImage.Height}",
+            $"Modelo: {_modelName ?? "sin modelo"} ({_model.Effort}, {_model.MaxCodes} código(s))",
+        };
+        if (run is null)
+        {
+            lines.Add("");
+            lines.Add("Sin inspeccionar. Pulsa ▶ Inspeccionar (F5), Enter o doble clic.");
+        }
+        else
+        {
+            if (run.Note.Length > 0)
+                lines.Add("Zonas: " + run.Note);
+            lines.Add("");
+            foreach (var r in run.Results)
+            {
+                lines.Add($"[{r.PatternName ?? "sin formato"}]  {r.Text}");
+                lines.Add($"      {r.Format} · vía {r.Stage}{(r.Trimmed ? " · RECORTADO" : "")}");
+            }
+            lines.Add("");
+            lines.Add($"Variante ganadora: {run.Stage} · {run.Ms} ms");
+        }
+        _detail.Text = string.Join(Environment.NewLine, lines);
+    }
+
+    private void SetVerdict(Run? run, bool busy = false)
+    {
+        (string text, Color back, Color fore) = busy ? ("Inspeccionando…", Color.FromArgb(60, 110, 170), Color.White)
+            : _currentImage is null ? ("Sin foto", Color.FromArgb(225, 225, 225), Color.DimGray)
+            : run is null ? ("Sin inspeccionar · F5", Color.FromArgb(225, 225, 225), Color.DimGray)
+            : run.Verdict switch
+            {
+                "OK" => ($"OK · {run.Results.Count}/{run.Expected} códigos", Color.FromArgb(46, 160, 67), Color.White),
+                "PARCIAL" => ($"PARCIAL · {run.Results.Count}/{run.Expected} códigos", Color.FromArgb(240, 170, 0), Color.Black),
+                _ => ("NG · ningún código", Color.FromArgb(200, 50, 50), Color.White),
+            };
+        _verdict.Text = text;
+        _verdict.BackColor = back;
+        _verdict.ForeColor = fore;
+    }
+
+    /// <summary>Dibuja el recuadro de cada codigo leido sobre la foto original.</summary>
+    private static Bitmap Annotate(Mat image, IReadOnlyList<CodeResult> results)
+    {
+        using var canvas = image.Clone();
+        foreach (var r in results)
+        {
+            for (int i = 0; i < r.Corners.Length; i++)
+                Cv2.Line(canvas, r.Corners[i], r.Corners[(i + 1) % r.Corners.Length], Scalar.LimeGreen, 3);
+
+            var top = new Point(r.Corners.Min(p => p.X), r.Corners.Min(p => p.Y) - 10);
+            Cv2.PutText(canvas, r.Text, top, HersheyFonts.HersheySimplex, 0.8, Scalar.LimeGreen, 2);
+        }
+        return BitmapConverter.ToBitmap(canvas);
+    }
+
+    // ================= carpeta completa =================
+
+    private async void StartScan()
+    {
+        if (_scan is not null || _files.Items.Count == 0)
+            return;
+        StopLadder();
+        CancelMarking(null);
+        var paths = _files.Items.Cast<ListViewItem>().Select(i => (string)i.Tag!).ToList();
+        var model = AppSettings.Clone(_model);
+        var zones = _zonesOn ? _fiducial : null;   // no se puede cambiar mientras dura (RefreshUi)
+        string? modelName = _modelName;
+        string? log = LogTarget();
+
+        _scan = new CancellationTokenSource();
+        var token = _scan.Token;
+        _stopping = false;
+        _progress.Maximum = paths.Count;
+        _progress.Value = 0;
+        _progress.Visible = true;
+        RefreshUi();
+
+        int ok = 0, partial = 0, ng = 0, done = 0;
+        string? logError = null;
+        var watch = Stopwatch.StartNew();
+        try
+        {
+            await Task.Run(() =>
+            {
+                foreach (string path in paths)
+                {
+                    if (token.IsCancellationRequested)
+                        break;
+                    Run run;
+                    try
+                    {
+                        using var image = Cv2.ImDecode(File.ReadAllBytes(path), ImreadModes.Color);
+                        if (image.Empty())
+                            throw new InvalidDataException("no es una imagen válida");
+                        string note = "";
+                        // Sin lock: Locate solo lee la plantilla, y mientras dura el
+                        // escaneo no se puede cambiar ni liberar el modelo.
+                        var rois = zones is null ? null : Zones(zones, model, image, out note);
+                        var (result, error) = Execute(image, ReaderFor(model, rois), note, modelName, path, log, "carpeta");
+                        run = result;
+                        logError ??= error;
+                    }
+                    catch (Exception ex)
+                    {
+                        run = new Run(Array.Empty<CodeResult>(), "ERROR: " + ex.Message, 0, "", model.MaxCodes);
+                    }
+
+                    switch (run.Verdict)
+                    {
+                        case "OK": ok++; break;
+                        case "PARCIAL": partial++; break;
+                        default: ng++; break;
+                    }
+                    int count = ++done;
+                    string summary = $"{count}/{paths.Count} — OK {ok} · PARCIAL {partial} · NG {ng} — {watch.Elapsed:mm\\:ss}";
+                    try
+                    {
+                        BeginInvoke(() =>
+                        {
+                            Record(path, run);
+                            if (path == _currentPath)
+                                ShowRun(run);
+                            _progress.Value = count;
+                            _status.Text = summary;
+                        });
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        break;   // ventana cerrandose
+                    }
+                }
+            }, token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelar antes de empezar es una salida normal.
+        }
+        finally
+        {
+            _scan.Dispose();
+            _scan = null;
+            _stopping = false;
+            if (!IsDisposed)
+            {
+                _progress.Visible = false;
+                _status.Text = $"{(token.IsCancellationRequested ? "Detenido" : "Terminado")}: {done} foto(s) — "
+                    + $"OK {ok} · PARCIAL {partial} · NG {ng} en {watch.Elapsed:mm\\:ss}"
+                    + (logError is not null ? " — " + logError : log is not null ? $" — registro: {ReadLog.FileFor(log)}" : "");
+                RefreshUi();
+            }
+        }
+    }
+
+    /// <summary>Esc / "Detener": para la carpeta (al acabar la foto en curso) y la escalera.</summary>
+    private void StopAll()
+    {
+        if (_scan is not null && !_stopping)
+        {
+            // Read no se puede cortar a medias: en Thorough sobre un BMP 4K son
+            // segundos. Que se vea que el clic llego.
+            _scan.Cancel();
+            _stopping = true;
+            _status.Text = "Deteniendo: termina la foto en curso…";
+        }
+        if (_live is not null)
+        {
+            StopLadder();
+            _stepsHeader.Text = "  Escalera detenida.";
+        }
+        RefreshUi();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!ConfirmDiscard())
+        {
+            e.Cancel = true;
+            return;
+        }
+        _live?.Cancel();
+        _scan?.Cancel();
+        TrySaveSettings();
+        base.OnFormClosing(e);
+    }
+
+    // ================= escalera en vivo =================
+
+    private void StopLadder()
+    {
+        _live?.Cancel();
+        _live = null;
+        RefreshUi();
+    }
+
+    /// <summary>
+    /// Muestra la escalera EN VIVO: cada variante aparece en cuanto se calcula, no
+    /// al final. Es la diferencia entre ver el resultado y ver el proceso.
+    /// </summary>
+    private const int MaxTiles = 200;
+
+    private void ShowLadderLive(Mat image, ReaderOptions options)
+    {
+        _live?.Cancel();
+        var cts = new CancellationTokenSource();
+        _live = cts;
+        ClearSteps();
+        RefreshUi();
+
+        // El trace corre en otro hilo y la Mat de cada paso solo vale hasta la
+        // siguiente iteracion: la miniatura se saca ahi mismo, no despues.
+        var copy = image.Clone();
+        int delay = _settings.LadderDelayMs;
+
+        _ = Task.Run(() =>
+        {
+            int n = 0, shown = 0;
+            try
+            {
+                using var tracer = new DataMatrixReader(options);
+                foreach (var step in tracer.Trace(copy))
+                {
+                    if (cts.IsCancellationRequested)
+                        return;
+                    n++;
+                    // ponytail: tope fijo. Una JPG da ~1150 pasos; tantas miniaturas
+                    // (3 ventanas cada una) ahogan la UI. Pasado el tope solo se
+                    // muestran las que leyeron.
+                    if (shown >= MaxTiles && step.Text is null)
+                        continue;
+                    shown++;
+                    var thumb = Thumbnail(step.Image, 150);
+                    string label = step.Label;
+                    string? text = step.Text;
+                    int index = n;
+
+                    try
+                    {
+                        _steps.BeginInvoke(() => AddTile(thumb, label, text, index, cts));
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        return;   // ventana cerrandose
+                    }
+
+                    if (delay > 0)
+                        Thread.Sleep(delay);
+                }
+            }
+            finally
+            {
+                copy.Dispose();
+                int total = n, visible = shown;
+                try
+                {
+                    _steps.BeginInvoke(() =>
+                    {
+                        if (_live != cts)
+                            return;
+                        StopLadder();
+                        string hidden = visible < total ? $" ({total - visible} sin lectura no se muestran)" : "";
+                        _stepsHeader.Text = $"  Escalera: {total} paso(s){hidden} — en verde, la variante que leyó";
+                    });
+                }
+                catch (InvalidOperationException) { /* ventana cerrandose */ }
+            }
+        }, cts.Token);
+    }
+
+    /// <summary>PictureBox.Dispose() NO libera su Image; con cientos de pasos eso es una fuga.</summary>
+    private void ClearSteps()
+    {
+        // Primero se quitan TODAS de golpe (Clear suspende el layout) y despues se
+        // liberan. Liberarlas una a una desde dentro del panel recolocaba todas las
+        // restantes en cada paso, O(n²): medido, 73 s de ventana congelada al
+        // cambiar de foto con ~650 miniaturas — por eso "Detener" no respondia.
+        // Y el foreach sobre la misma coleccion que Dispose va vaciando se saltaba
+        // la mitad: quedaban vivas, con sus handles, para siempre.
+        var tiles = _steps.Controls.Cast<Control>().ToArray();
+        _steps.Controls.Clear();
+        _tips.RemoveAll();
+        foreach (var tile in tiles)
+        {
+            foreach (Control child in tile.Controls)
+                if (child is PictureBox { Image: { } bmp })
+                    bmp.Dispose();
+            tile.Dispose();
+        }
+    }
+
+    private void AddTile(Bitmap thumb, string label, string? text, int index, CancellationTokenSource cts)
+    {
+        if (cts.IsCancellationRequested || _live != cts)
+        {
+            thumb.Dispose();
+            return;   // llego tarde: ya hay otra foto seleccionada
+        }
+
+        bool hit = text is not null;
+        var box = new PictureBox
+        {
+            Width = 150,
+            Height = 150,
+            SizeMode = PictureBoxSizeMode.Zoom,
+            Image = thumb,
+            BackColor = Color.Black,
+        };
+        var caption = new Label
+        {
+            Text = (hit ? "LEÍDO  " : $"{index}. ") + label,
+            Dock = DockStyle.Bottom,
+            Height = 30,
+            ForeColor = hit ? Color.Black : Color.Gainsboro,
+            BackColor = hit ? Color.LimeGreen : Color.FromArgb(40, 40, 40),
+            TextAlign = ContentAlignment.MiddleLeft,
+        };
+        var tile = new Panel
+        {
+            Width = 156,
+            Height = 186,
+            BackColor = hit ? Color.LimeGreen : Color.FromArgb(60, 60, 60),
+            Padding = new Padding(3),
+        };
+        tile.Controls.Add(box);
+        tile.Controls.Add(caption);
+        _tips.SetToolTip(box, hit ? $"{label}\n=> {text}" : label);
+
+        _steps.Controls.Add(tile);
+        _steps.ScrollControlIntoView(tile);   // seguir el avance sin tocar la barra
+        _stepsHeader.Text = hit ? $"  Paso {index}: {label} — LEÍDO {text}" : $"  Paso {index}: {label}";
+    }
+
+    /// <summary>Miniatura: la variante puede ser 4K, no se puede mostrar entera.</summary>
+    private static Bitmap Thumbnail(Mat source, int maxSide)
+    {
+        double scale = (double)maxSide / Math.Max(source.Width, source.Height);
+        using var small = new Mat();
+        if (scale < 1.0)
+            Cv2.Resize(source, small, new OpenCvSharp.Size(0, 0), scale, scale, InterpolationFlags.Area);
+        else
+            source.CopyTo(small);
+        return BitmapConverter.ToBitmap(small);
+    }
+
+    // ================= marcar ancla y zonas con el raton =================
 
     private void StartMarking(Marking what)
     {
         if (_currentImage is null)
         {
-            _status.Text = "Selecciona primero una imagen.";
+            _status.Text = "Selecciona primero una foto.";
             return;
         }
-        // Marcar tiene prioridad sobre seguir mirando la escalera: si te has
-        // equivocado de zona, tienes que poder rehacerla sin esperar.
-        StopLadder(null);
+        // Marcar tiene prioridad sobre seguir mirando la escalera.
+        StopLadder();
         _marking = what;
         _preview.Cursor = Cursors.Cross;
         _status.Text = what == Marking.Origin
-            ? "Arrastra sobre un detalle que SIEMPRE este y siempre igual (conector, componente, serigrafia)."
-            : "Arrastra sobre la zona donde vive el codigo.";
+            ? "Arrastra sobre un detalle que SIEMPRE esté y siempre igual (conector, componente, serigrafía). Esc cancela."
+            : "Arrastra sobre la zona donde está el código. Esc cancela.";
+        _preview.Invalidate();
+    }
+
+    private void CancelMarking(string? note)
+    {
+        if (_marking == Marking.None)
+            return;
+        _marking = Marking.None;
+        _dragBox = Rectangle.Empty;
+        _preview.Cursor = Cursors.Default;
+        _preview.Invalidate();
+        if (note is not null)
+            _status.Text = note;
     }
 
     private void PreviewMouseDown(object? sender, MouseEventArgs e)
     {
         _preview.Focus();   // sin foco la rueda no llega al control
-        // Ctrl+arrastrar mueve, igual que el boton derecho. Ctrl tiene prioridad
-        // sobre el marcado: asi se puede encuadrar sin salir del modo marcar.
-        if (e.Button == MouseButtons.Right || (e.Button == MouseButtons.Left && ModifierKeys.HasFlag(Keys.Control)))
+        // Mover: boton derecho, Ctrl+arrastrar, o arrastrar sin estar marcando.
+        bool pan = e.Button == MouseButtons.Right
+            || (e.Button == MouseButtons.Left && (ModifierKeys.HasFlag(Keys.Control) || _marking == Marking.None));
+        if (pan)
         {
             _panning = true;
             _panFrom = e.Location;
             _preview.Cursor = Cursors.SizeAll;
             return;
         }
-        if (_marking == Marking.None)
-            return;
         _dragFrom = e.Location;
         _dragBox = new Rectangle(e.X, e.Y, 0, 0);
     }
@@ -322,57 +1397,63 @@ public class MainForm : Form
             return;
 
         var rect = ToImageRect(_dragBox);
-        _dragBox = Rectangle.Empty;
-        _preview.Cursor = Cursors.Default;
         var what = _marking;
-        _marking = Marking.None;
-        _preview.Invalidate();
+        CancelMarking(null);
 
         if (rect.Width < 8 || rect.Height < 8)
         {
-            _status.Text = "Rectangulo demasiado chico, vuelve a intentarlo.";
+            _status.Text = "Rectángulo demasiado chico, vuelve a intentarlo.";
             return;
         }
 
         if (what == Marking.Origin)
         {
             _pendingOrigin = rect;
-            _pendingAreas.Clear();
-            _markArea.Enabled = true;
-            _status.Text = $"Origen: {rect.Width}x{rect.Height} en ({rect.X},{rect.Y}). Ahora anade una o mas areas.";
+            ReplaceZones(null);
+            _dirty = true;
+            RefreshUi();
+            // Flujo guiado: tras el ancla, directo a marcar la primera zona.
+            StartMarking(Marking.Area);
+            _status.Text = $"Ancla marcada ({rect.Width}×{rect.Height}). Ahora arrastra sobre la zona del primer código. Esc cancela.";
             return;
         }
 
-        if (_pendingOrigin is null)
+        try
         {
-            _status.Text = "Marca primero el origen.";
+            if (_pendingOrigin is { } origin)
+            {
+                ReplaceZones(new Fiducial(_currentImage, origin, new[] { rect }));
+                _pendingOrigin = null;
+            }
+            else if (_fiducial is not null)
+            {
+                // La zona se marca en ESTA foto, pero se guarda en coordenadas de la
+                // de referencia: se descuenta lo que se movio el ancla.
+                if (_anchorBox is not { } found)
+                {
+                    _status.Text = "No encuentro el ancla del modelo en esta foto: marca la zona en una foto donde se vea, o marca un ancla nueva.";
+                    return;
+                }
+                var inReference = new Rect(rect.X - (found.X - _fiducial.Anchor.X), rect.Y - (found.Y - _fiducial.Anchor.Y), rect.Width, rect.Height);
+                ReplaceZones(_fiducial.WithAreas(_fiducial.SearchAreas.Append(inReference)));
+            }
+            else
+            {
+                _status.Text = "Marca primero el ancla.";
+                return;
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            _status.Text = ex.Message;
             return;
         }
-
-        // Las areas se acumulan: los codigos de una placa suelen estar separados.
-        _pendingAreas.Add(rect);
-        _fiducial?.Dispose();
-        _fiducial = new Fiducial(_currentImage, _pendingOrigin.Value, _pendingAreas);
-        _useRecipe.Enabled = true;
-        _useRecipe.Checked = true;
-        _saveRecipe.Enabled = true;
-        _status.Text = $"Receta con {_pendingAreas.Count} area(s). \"2. Anadir area\" para otra, o selecciona una foto para probarla.";
-        ShowSelected();
+        _dirty = true;
+        _status.Text = $"{_fiducial!.SearchAreas.Count} zona(s). Añade otra, o pulsa ▶ Inspeccionar (F5) para probar. Ctrl+S guarda el modelo.";
+        RefreshUi();
     }
 
-    private void ResetRecipe()
-    {
-        _fiducial?.Dispose();
-        _fiducial = null;
-        _pendingOrigin = null;
-        _pendingAreas.Clear();
-        _markArea.Enabled = false;
-        _saveRecipe.Enabled = false;
-        _useRecipe.Enabled = false;
-        _status.Text = "Receta borrada: se busca en toda la imagen.";
-        _preview.Invalidate();
-        ShowSelected();
-    }
+    // ================= vista: zoom, paneo y dibujo =================
 
     private Rect ToImageRect(Rectangle box)
     {
@@ -420,15 +1501,12 @@ public class MainForm : Form
         if (Math.Abs(_zoom - old) < 1e-9)
             return;
 
-        // Mantener bajo el cursor el mismo punto de la imagen.
         double fx = before.Width > 0 ? (e.X - before.X) / (double)before.Width : 0.5;
         double fy = before.Height > 0 ? (e.Y - before.Y) / (double)before.Height : 0.5;
         var after = DrawnBounds();
         _pan.X += (int)(e.X - (after.X + fx * after.Width));
         _pan.Y += (int)(e.Y - (after.Y + fy * after.Height));
         ClampPan();
-
-        _status.Text = $"zoom {_zoom:0.#}x — Ctrl+arrastrar o boton derecho para mover, doble clic o \"Reiniciar zoom\" para volver";
         _preview.Invalidate();
     }
 
@@ -436,14 +1514,10 @@ public class MainForm : Form
     {
         _zoom = 1.0;
         _pan = System.Drawing.Point.Empty;
-        _status.Text = "Zoom reiniciado.";
         _preview.Invalidate();
     }
 
-    /// <summary>
-    /// Impide que la imagen se vaya fuera del panel. Sin esto, un arrastre largo
-    /// la deja fuera de la vista y parece que la ventana se rompio.
-    /// </summary>
+    /// <summary>Impide que la imagen se vaya fuera del panel.</summary>
     private void ClampPan()
     {
         if (_shown is null)
@@ -454,7 +1528,6 @@ public class MainForm : Form
         double fit = Math.Min((double)_preview.Width / _shown.Width, (double)_preview.Height / _shown.Height);
         int w = (int)(_shown.Width * fit * _zoom);
         int h = (int)(_shown.Height * fit * _zoom);
-        // Se permite sacarla como mucho hasta dejar un cuarto del panel visible.
         int maxX = Math.Max(0, (w - _preview.Width) / 2) + _preview.Width / 4;
         int maxY = Math.Max(0, (h - _preview.Height) / 2) + _preview.Height / 4;
         _pan.X = Math.Clamp(_pan.X, -maxX, maxX);
@@ -463,502 +1536,78 @@ public class MainForm : Form
 
     private void PreviewPaint(object? sender, PaintEventArgs e)
     {
+        var g = e.Graphics;
         if (_shown is null)
+        {
+            string hint = _files.Items.Count == 0
+                ? "Arrastra aquí una carpeta o fotos\n\no usa  Archivo › Abrir carpeta  (Ctrl+O)"
+                : "Selecciona una foto de la lista";
+            using var font = new Font(Font.FontFamily, 13f);
+            using var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            g.DrawString(hint, font, Brushes.Gray, _preview.ClientRectangle, format);
             return;
+        }
 
         // Con zoom alto interesa ver el pixel, no una interpolacion inventada.
-        e.Graphics.InterpolationMode = _zoom > 2.5
+        g.InterpolationMode = _zoom > 2.5
             ? System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor
             : System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-        e.Graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
-        e.Graphics.DrawImage(_shown, DrawnBounds());
+        g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+        g.DrawImage(_shown, DrawnBounds());
 
-        if (_fiducial is not null && _useRecipe.Checked && _currentImage is not null)
+        using (var anchorPen = new Pen(Color.DeepSkyBlue, 2))
+        using (var pendingPen = new Pen(Color.DeepSkyBlue, 2) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash })
+        using (var areaPen = new Pen(Color.Gold, 2) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash })
         {
-            var anchor = _fiducial.LocateAnchor(_currentImage);
-            if (anchor is not null)
-                using (var pen = new Pen(Color.DeepSkyBlue, 2))
-                    e.Graphics.DrawRectangle(pen, ToControlRect(anchor.Value));
-
-            using var areaPen = new Pen(Color.Gold, 2) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash };
-            using var brush = new SolidBrush(Color.Gold);
+            if (_anchorBox is { } anchor)
+            {
+                var box = ToControlRect(anchor);
+                g.DrawRectangle(anchorPen, box);
+                g.DrawString("ancla", Font, Brushes.DeepSkyBlue, box.X, box.Bottom + 2);
+            }
+            if (_pendingOrigin is { } pending)
+            {
+                var box = ToControlRect(pending);
+                g.DrawRectangle(pendingPen, box);
+                g.DrawString("ancla nueva", Font, Brushes.DeepSkyBlue, box.X, box.Bottom + 2);
+            }
             int n = 0;
-            foreach (var area in _fiducial.Locate(_currentImage, out _))
+            foreach (var area in _zoneBoxes)
             {
                 var box = ToControlRect(area);
-                e.Graphics.DrawRectangle(areaPen, box);
-                e.Graphics.DrawString((++n).ToString(), Font, brush, box.X + 3, box.Y + 3);
+                g.DrawRectangle(areaPen, box);
+                g.DrawString($"zona {++n}", Font, Brushes.Gold, box.X + 3, box.Y + 3);
             }
         }
 
         if (_dragBox.Width > 0)
             using (var pen = new Pen(_marking == Marking.Origin ? Color.DeepSkyBlue : Color.Gold, 2))
-                e.Graphics.DrawRectangle(pen, _dragBox);
-    }
+                g.DrawRectangle(pen, _dragBox);
 
-    private void SaveRecipe()
-    {
-        if (_fiducial is null)
-            return;
-        using var dialog = new SaveFileDialog { Filter = "Receta (*.receta)|*.receta", FileName = "codigo.receta" };
-        if (dialog.ShowDialog() != DialogResult.OK)
-            return;
-        _fiducial.Save(dialog.FileName);
-        _status.Text = $"Receta guardada en {dialog.FileName}";
-    }
-
-    private void LoadRecipe()
-    {
-        using var dialog = new OpenFileDialog { Filter = "Receta (*.receta)|*.receta" };
-        if (dialog.ShowDialog() != DialogResult.OK)
-            return;
-        try
+        if (_marking != Marking.None)
         {
-            _fiducial?.Dispose();
-            _fiducial = Fiducial.Load(dialog.FileName);
-            _useRecipe.Enabled = true;
-            _useRecipe.Checked = true;
-            _saveRecipe.Enabled = true;
-            _status.Text = $"Receta cargada: {_fiducial.SearchAreas.Count} area(s)";
-            ShowSelected();
+            string banner = _marking == Marking.Origin
+                ? "Arrastra sobre el ANCLA: algo que siempre esté igual · Esc cancela"
+                : "Arrastra sobre la ZONA de un código · Esc cancela";
+            using var back = new SolidBrush(Color.FromArgb(200, 20, 20, 20));
+            var size = g.MeasureString(banner, Font);
+            var bar = new RectangleF((_preview.Width - size.Width) / 2 - 10, 8, size.Width + 20, size.Height + 8);
+            g.FillRectangle(back, bar);
+            g.DrawString(banner, Font, _marking == Marking.Origin ? Brushes.DeepSkyBlue : Brushes.Gold, bar.X + 10, bar.Y + 4);
         }
-        catch (Exception ex)
-        {
-            _status.Text = $"No se pudo cargar: {ex.Message}";
-        }
-    }
-
-    /// <summary>Zonas que tocan para esta foto, segun la receta activa.</summary>
-    private IReadOnlyList<Rect>? RecipeRois(Mat image, out string note)
-    {
-        note = "";
-        if (_fiducial is null || !_useRecipe.Checked)
-            return null;
-
-        var areas = _fiducial.Locate(image, out double score);
-        if (areas.Count == 0)
-        {
-            note = _strict.Checked
-                ? $"ANCLA NO ENCONTRADA (correlacion {score:0.00} < {_fiducial.MinScore:0.00}) — con \"solo zonas\" no se lee nada"
-                : $"ANCLA NO ENCONTRADA (correlacion {score:0.00} < {_fiducial.MinScore:0.00}) — se busca en TODA la imagen";
-            // En estricto se devuelve una zona vacia: asi no se lee fuera.
-            return _strict.Checked ? new[] { new Rect(0, 0, 1, 1) } : null;
-        }
-        note = $"ancla {score:0.00} — {areas.Count} zona(s): " + string.Join(", ", areas.Select(a => $"{a.Width}x{a.Height} en ({a.X},{a.Y})"));
-        return areas;
-    }
-
-    private void PickFolder()
-    {
-        using var dialog = new FolderBrowserDialog { Description = "Carpeta con imagenes (busca tambien en subcarpetas)" };
-        if (dialog.ShowDialog() != DialogResult.OK)
-            return;
-        LoadFolder(dialog.SelectedPath);
-    }
-
-    private void LoadFolder(string folder)
-    {
-        _folder = folder;
-        _files.Items.Clear();
-        var found = Directory.EnumerateFiles(_folder, "*.*", SearchOption.AllDirectories)
-            .Where(IsImage)
-            .OrderBy(p => p)
-            .ToList();
-
-        foreach (string path in found)
-        {
-            var item = new ListViewItem(Path.GetFileName(path)) { Tag = path };
-            item.SubItems.Add("");
-            item.SubItems.Add("");
-            item.SubItems.Add("");
-            _files.Items.Add(item);
-        }
-        _status.Text = $"{found.Count} imagenes en {_folder}";
-    }
-
-    private static bool IsImage(string path)
-    {
-        string e = Path.GetExtension(path).ToLowerInvariant();
-        return e is ".jpg" or ".jpeg" or ".png" or ".bmp" or ".tif" or ".tiff";
-    }
-
-    // ---------- una imagen: lectura + escalera visible ----------
-
-    /// <summary>
-    /// Lee la foto seleccionada. Decodificar y leer van fuera del hilo de UI: en
-    /// Fast son ~1 s y en Thorough sobre un BMP 4K varios, y con la ventana
-    /// congelada ese rato no respondia nada (ni "Detener" del escaneo).
-    /// </summary>
-    private async void ShowSelected()
-    {
-        if (_files.SelectedItems.Count == 0)
-            return;
-        var row = _files.SelectedItems[0];
-        string path = (string)row.Tag!;
-        int ticket = ++_showTicket;   // si mientras tanto se elige otra, esta se descarta
-
-        StopLadder(null);   // la escalera de la foto anterior ya no interesa
-        Cursor = Cursors.AppStarting;
-        _status.Text = $"leyendo {Path.GetFileName(path)}...";
-        try
-        {
-            using var image = await Task.Run(() => Cv2.ImDecode(File.ReadAllBytes(path), ImreadModes.Color));
-            if (ticket != _showTicket)
-                return;
-            if (image.Empty())
-            {
-                _status.Text = $"No se pudo decodificar {Path.GetFileName(path)}";
-                return;
-            }
-
-            _currentImage?.Dispose();
-            _currentImage = image.Clone();
-
-            // La receta y las opciones se resuelven aqui, en el hilo de UI: _fiducial
-            // solo se toca desde este hilo (y desde el escaneo, ver LockRecipe).
-            var roi = RecipeRois(image, out string recipeNote);
-            var options = Options(roi);
-            var watch = Stopwatch.StartNew();
-            var (results, lastStage) = await Task.Run(() =>
-            {
-                using var reader = new DataMatrixReader(options);
-                return (reader.Read(image), reader.LastStage);
-            });
-            watch.Stop();
-            if (ticket != _showTicket)
-                return;
-
-            _shown?.Dispose();
-            _shown = Annotate(image, results);
-            ClampPan();   // la foto nueva puede tener otro tamaño que la anterior
-
-            _detail.Text = string.Join(Environment.NewLine,
-                new[] { $"{Path.GetFileName(path)}  {image.Width}x{image.Height}",
-                        $"{results.Count} codigo(s) en {watch.ElapsedMilliseconds} ms, variante ganadora: {lastStage}",
-                        recipeNote.Length > 0 ? "receta: " + recipeNote : "receta: no", "" }
-                .Concat(results.Select(r => $"[{r.PatternName ?? "sin patron"}] {r.Format}\r\n  {r.Text}\r\n  via {r.Stage}")));
-
-            row.SubItems[1].Text = results.Count > 0 ? results[0].Text : "sin detecciones";
-            row.SubItems[2].Text = lastStage;
-            row.SubItems[3].Text = watch.ElapsedMilliseconds.ToString();
-            row.BackColor = results.Count > 0 ? Color.FromArgb(225, 245, 225) : Color.FromArgb(250, 225, 225);
-
-            _preview.Invalidate();   // repinta ancla y area encima de la foto
-            ShowLadderLive(image, options);
-        }
-        catch (Exception ex)
-        {
-            if (ticket == _showTicket)
-                _status.Text = $"Error: {ex.Message}";
-        }
-        finally
-        {
-            if (ticket == _showTicket)
-                Cursor = Cursors.Default;
-        }
-    }
-
-    /// <summary>Dibuja el recuadro de cada codigo leido sobre la foto original.</summary>
-    private static Bitmap Annotate(Mat image, IReadOnlyList<CodeResult> results)
-    {
-        using var canvas = image.Clone();
-        foreach (var r in results)
-        {
-            for (int i = 0; i < r.Corners.Length; i++)
-                Cv2.Line(canvas, r.Corners[i], r.Corners[(i + 1) % r.Corners.Length], Scalar.LimeGreen, 3);
-
-            var top = new Point(r.Corners.Min(p => p.X), r.Corners.Min(p => p.Y) - 10);
-            Cv2.PutText(canvas, r.Text, top, HersheyFonts.HersheySimplex, 0.8, Scalar.LimeGreen, 2);
-        }
-        return BitmapConverter.ToBitmap(canvas);
-    }
-
-    /// <summary>
-    /// Muestra la escalera EN VIVO: cada variante aparece en cuanto se calcula, no
-    /// al final. Es la diferencia entre ver el resultado y ver el proceso.
-    /// </summary>
-    /// <summary>Corta la escalera en curso. Se llama al marcar zonas y desde "Detener".</summary>
-    private void StopLadder(string? note)
-    {
-        _live?.Cancel();
-        _live = null;
-        _stop.Enabled = false;
-        if (note is not null)
-            _status.Text = note;
-    }
-
-    private void ShowLadderLive(Mat image, ReaderOptions options)
-    {
-        _live?.Cancel();
-        var cts = new CancellationTokenSource();
-        _live = cts;
-        _stop.Enabled = true;
-
-        ClearSteps();
-
-        // El trace corre en otro hilo y la Mat de cada paso solo vale hasta la
-        // siguiente iteracion: la miniatura se saca ahi mismo, no despues.
-        var copy = image.Clone();
-        int delay = _speed.SelectedIndex switch { 0 => 0, 1 => 90, _ => 300 };
-
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                using var tracer = new DataMatrixReader(options);
-                int n = 0;
-                foreach (var step in tracer.Trace(copy))
-                {
-                    if (cts.IsCancellationRequested)
-                        return;
-                    n++;
-                    var thumb = Thumbnail(step.Image, 150);
-                    string label = step.Label;
-                    string? text = step.Text;
-                    int index = n;
-
-                    try
-                    {
-                        _steps.BeginInvoke(() => AddTile(thumb, label, text, index, cts));
-                    }
-                    catch (InvalidOperationException)
-                    {
-                        return;   // ventana cerrandose
-                    }
-
-                    if (delay > 0)
-                        Thread.Sleep(delay);
-                }
-            }
-            finally
-            {
-                copy.Dispose();
-                try { _steps.BeginInvoke(() => { if (_live == cts) StopLadder(null); }); }
-                catch (InvalidOperationException) { /* ventana cerrandose */ }
-            }
-        }, cts.Token);
-    }
-
-    /// <summary>PictureBox.Dispose() NO libera su Image; con cientos de pasos eso es una fuga.</summary>
-    private void ClearSteps()
-    {
-        // Primero se quitan TODAS de golpe (Clear suspende el layout) y despues se
-        // liberan. Liberarlas una a una desde dentro del panel recolocaba todas las
-        // restantes en cada paso, O(n²): medido, 73 s de ventana congelada al
-        // cambiar de foto con ~650 miniaturas — por eso "Detener" no respondia.
-        // Y el foreach sobre la misma coleccion que Dispose va vaciando se saltaba
-        // la mitad: quedaban vivas, con sus handles, para siempre.
-        var tiles = _steps.Controls.Cast<Control>().ToArray();
-        _steps.Controls.Clear();
-        _tips.RemoveAll();
-        foreach (var tile in tiles)
-        {
-            foreach (Control child in tile.Controls)
-                if (child is PictureBox { Image: { } bmp })
-                    bmp.Dispose();
-            tile.Dispose();
-        }
-    }
-
-    private void AddTile(Bitmap thumb, string label, string? text, int index, CancellationTokenSource cts)
-    {
-        if (cts.IsCancellationRequested || _live != cts)
-        {
-            thumb.Dispose();
-            return;   // llego tarde: ya hay otra imagen seleccionada
-        }
-
-        bool hit = text is not null;
-        var box = new PictureBox
-        {
-            Width = 150,
-            Height = 150,
-            SizeMode = PictureBoxSizeMode.Zoom,
-            Image = thumb,
-            BackColor = Color.Black,
-        };
-        var caption = new Label
-        {
-            Text = (hit ? "LEIDO  " : $"{index}. ") + label,
-            Dock = DockStyle.Bottom,
-            Height = 30,
-            ForeColor = hit ? Color.Black : Color.Gainsboro,
-            BackColor = hit ? Color.LimeGreen : Color.FromArgb(40, 40, 40),
-            TextAlign = ContentAlignment.MiddleLeft,
-        };
-        var tile = new Panel
-        {
-            Width = 156,
-            Height = 186,
-            BackColor = hit ? Color.LimeGreen : Color.FromArgb(60, 60, 60),
-            Padding = new Padding(3),
-        };
-        tile.Controls.Add(box);
-        tile.Controls.Add(caption);
-        _tips.SetToolTip(box, hit ? $"{label}\n=> {text}" : label);
-
-        _steps.Controls.Add(tile);
-        _steps.ScrollControlIntoView(tile);   // seguir el avance sin tocar la barra
-        _status.Text = hit ? $"paso {index}: {label} — LEIDO {text}" : $"paso {index}: {label}";
-    }
-
-    /// <summary>Miniatura: la variante puede ser 4K, no se puede mostrar entera.</summary>
-    private static Bitmap Thumbnail(Mat source, int maxSide)
-    {
-        double scale = (double)maxSide / Math.Max(source.Width, source.Height);
-        using var small = new Mat();
-        if (scale < 1.0)
-            Cv2.Resize(source, small, new OpenCvSharp.Size(0, 0), scale, scale, InterpolationFlags.Area);
-        else
-            source.CopyTo(small);
-        return BitmapConverter.ToBitmap(small);
-    }
-
-    // ---------- carpeta completa ----------
-
-    private void ToggleScan()
-    {
-        if (_scan is not null)
-        {
-            // Para al terminar la foto en curso (Read no se puede cortar a medias):
-            // en Thorough sobre un BMP 4K son segundos. Que se vea que el clic llego.
-            _scan.Cancel();
-            _scanAll.Text = "Deteniendo...";
-            _scanAll.Enabled = false;
-            return;
-        }
-        if (_files.Items.Count == 0)
-            return;
-
-        _scan = new CancellationTokenSource();
-        _scanAll.Text = "Detener";
-        LockRecipe(true);
-        _ = ScanAll(_scan.Token);
-    }
-
-    /// <summary>
-    /// El escaneo usa _fiducial desde otro hilo. Anadir area, Limpiar y Cargar lo
-    /// liberan, y liberar una Mat nativa mientras MatchTemplate la lee no lanza:
-    /// tumba el proceso. Mientras dura el escaneo, la receta no se toca.
-    /// </summary>
-    private void LockRecipe(bool locked)
-    {
-        if (locked)
-        {
-            _marking = Marking.None;   // un marcado a medias tambien acabaria en Dispose
-            _preview.Cursor = Cursors.Default;
-        }
-        _markOrigin.Enabled = _clearAreas.Enabled = _loadRecipe.Enabled = !locked;
-        _markArea.Enabled = !locked && _pendingOrigin is not null;
-    }
-
-    private async Task ScanAll(CancellationToken token)
-    {
-        var paths = _files.Items.Cast<ListViewItem>().Select(i => (Item: i, Path: (string)i.Tag!)).ToList();
-        var effort = (Effort)_effort.SelectedItem!;
-        int maxCodes = (int)_maxCodes.Value;
-        // La receta se aplica por foto: el ancla se busca en cada una, que es el
-        // punto — que el area siga a la placa aunque venga corrida.
-        var fiducial = _useRecipe.Checked ? _fiducial : null;
-        bool strict = _strict.Checked;
-        _progress.Maximum = paths.Count;
-        _progress.Value = 0;
-
-        int hits = 0, done = 0;
-        var watch = Stopwatch.StartNew();
-
-        try
-        {
-            await Task.Run(() =>
-            {
-                foreach (var (item, path) in paths)
-                {
-                    if (token.IsCancellationRequested)
-                        break;
-
-                    string text, stage;
-                    long ms;
-                    try
-                    {
-                        var started = Stopwatch.StartNew();
-                        using var image = Cv2.ImDecode(File.ReadAllBytes(path), ImreadModes.Color);
-                        IReadOnlyList<Rect> rois = Array.Empty<Rect>();
-                        if (fiducial is not null)
-                        {
-                            // Sin lock: Locate solo lee la plantilla, y LockRecipe
-                            // impide liberarla mientras dura el escaneo.
-                            rois = fiducial.Locate(image, out _);
-                            // Estricto y sin ancla: zona vacia, no se lee fuera.
-                            if (rois.Count == 0 && strict)
-                                rois = new[] { new Rect(0, 0, 1, 1) };
-                        }
-
-                        using var reader = new DataMatrixReader(new ReaderOptions
-                        {
-                            Effort = effort,
-                            MaxCodes = maxCodes,
-                            RequirePatternMatch = false,
-                            Rois = rois,
-                            RoiFallback = !strict,
-                        });
-                        var results = reader.Read(image);
-                        started.Stop();
-                        ms = started.ElapsedMilliseconds;
-                        stage = reader.LastStage;
-                        text = results.Count > 0 ? string.Join(" | ", results.Select(r => r.Text)) : "sin detecciones";
-                        if (results.Count > 0) hits++;
-                    }
-                    catch (Exception ex)
-                    {
-                        text = "ERROR: " + ex.Message;
-                        stage = "-";
-                        ms = 0;
-                    }
-
-                    done++;
-                    bool ok = !text.StartsWith("sin") && !text.StartsWith("ERROR");
-                    int localDone = done, localHits = hits;
-                    _files.BeginInvoke(() =>
-                    {
-                        item.SubItems[1].Text = text;
-                        item.SubItems[2].Text = stage;
-                        item.SubItems[3].Text = ms.ToString();
-                        item.BackColor = ok ? Color.FromArgb(225, 245, 225) : Color.FromArgb(250, 225, 225);
-                        _progress.Value = localDone;
-                        _status.Text = $"{localDone}/{paths.Count} — leidas {localHits} ({100.0 * localHits / localDone:0.0}%) — {watch.Elapsed:mm\\:ss}";
-                    });
-                }
-            }, token);
-        }
-        catch (OperationCanceledException)
-        {
-            // Cancelar es una salida normal, no un error.
-        }
-        finally
-        {
-            _scan?.Dispose();
-            _scan = null;
-            _scanAll.Text = "Escanear carpeta";
-            _scanAll.Enabled = true;
-            LockRecipe(false);
-            _status.Text = $"Terminado: {hits}/{done} leidas ({(done > 0 ? 100.0 * hits / done : 0):0.0}%) en {watch.Elapsed:mm\\:ss}";
-        }
-    }
-
-    protected override void OnFormClosing(FormClosingEventArgs e)
-    {
-        _live?.Cancel();
-        _scan?.Cancel();
-        base.OnFormClosing(e);
     }
 
     [STAThread]
-    public static void Main(string[] args)
+    public static int Main(string[] args)
     {
+        if (args is ["--autotest"])
+            return InspectorChecks.Run();
+
         ApplicationConfiguration.Initialize();
         try
         {
             Application.Run(new MainForm(args.FirstOrDefault()));
+            return 0;
         }
         catch (Exception ex)
         {
@@ -966,6 +1615,7 @@ public class MainForm : Form
             string log = Path.Combine(Path.GetTempPath(), "inspector_error.txt");
             File.WriteAllText(log, ex.ToString());
             MessageBox.Show($"{ex.Message}\n\nDetalle en {log}", "Inspector Data Matrix");
+            return 1;
         }
     }
 }

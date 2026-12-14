@@ -92,6 +92,19 @@ public sealed class Fiducial : IDisposable
         return areas;
     }
 
+    /// <summary>
+    /// La misma ancla con otras areas (en coordenadas de la foto de referencia).
+    /// Para anadir una zona a un modelo ya guardado sin volver a recortar el ancla
+    /// de otra foto, que la dejaria desplazada.
+    /// </summary>
+    public Fiducial WithAreas(IEnumerable<Rect> areas)
+    {
+        var list = areas.Where(a => a.Width > 0 && a.Height > 0).ToList();
+        if (list.Count == 0)
+            throw new ArgumentException("Hace falta al menos un area de busqueda.", nameof(areas));
+        return new Fiducial(Template.Clone(), Anchor, list, MinScore);
+    }
+
     /// <summary>Donde quedo el ancla en esta foto, para dibujarla. null si no aparecio.</summary>
     public Rect? LocateAnchor(Mat image)
     {

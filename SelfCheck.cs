@@ -370,6 +370,14 @@ public static class SelfCheck
             }
             File.Delete(file);
 
+            // Anadir una zona a un modelo guardado conserva el ancla original.
+            using (var more = fiducial.WithAreas(fiducial.SearchAreas.Append(new Rect(10, 10, 40, 40))))
+            {
+                var three = more.Locate(shifted, out _);
+                Assert(three.Count == 3 && three[0] == rois[0] && three[2].X == 10 + dx,
+                    $"WithAreas no conserva el ancla: {three.Count} zonas");
+            }
+
             LastStage = $"ancla {score:0.00}, 2 zonas siguen a ({rois[0].X},{rois[0].Y}) y ({rois[1].X},{rois[1].Y})";
         });
 

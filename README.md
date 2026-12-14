@@ -148,68 +148,92 @@ pantallazo, conviene ver si el AOI puede guardar a resolución nativa.
 ```powershell
 dotnet run --project Inspector
 dotnet run --project Inspector -- "C:\fotos"     # abre esa carpeta al arrancar
+dotnet run --project Inspector -- --autotest     # modelos, nombres y registro CSV; exit 0 si pasa
 ```
 
-Abre una carpeta (busca en subcarpetas), decodifica cada foto y **muestra la escalera
-de restauración paso a paso**: cada variante que el lector genera —gris, contraste,
-unsharp, ×3 otsu, ×12 adaptG31, los recortes del localizador— como miniatura, con la
-que logró leer marcada en verde. Arriba, la foto original con el recuadro y el texto
-de cada código encontrado.
+**Abrir no es inspeccionar.** Se abre una carpeta (Ctrl+O, busca en subcarpetas),
+unas fotos sueltas, o se arrastran a la ventana. Elegir una foto sólo la muestra
+—"Sin inspeccionar · F5"— y la lectura empieza cuando se pide:
 
-Las miniaturas aparecen **en vivo**, una a una según el lector las calcula — no al
-final. Se ve el proceso, no sólo el resultado: cada paso se numera, la barra de estado
-dice cuál se está probando, el panel se desplaza solo para seguirlo, y la que acierta
-se marca en verde. `Ritmo: rápido / normal / lento` regula la pausa entre pasos
-(0 / 90 / 300 ms) para poder seguirlo con la vista.
+| | |
+|---|---|
+| **▶ Inspeccionar** (F5, Enter o doble clic) | lee la foto elegida y enseña la escalera |
+| **▶▶ Inspeccionar carpeta** (F6) | recorre todas en segundo plano |
+| **■ Detener** (Esc) | corta lo que esté corriendo; pasa a "Deteniendo…" y para al acabar la foto en curso |
 
-- Selector `Fast / Balanced / Thorough` que re-procesa la foto seleccionada.
-- **"Codigos a leer"**: cuántos se esperan en el cuadro. En cuanto los junta, el
-  lector para — ni prueba más variantes ni recorre más candidatos.
-- **"Detener escalera"** corta el recorrido en curso. Marcar una zona también lo
-  corta solo: si te equivocaste de zona, puedes rehacerla sin esperar.
-- **Zoom** en la vista: rueda para acercar (centrado en el cursor), botón derecho
-  para mover, doble clic para reiniciar. Por encima de 2.5× pinta píxel a píxel
-  en vez de interpolar, para ver el símbolo tal cual es.
-- "Escanear carpeta": recorre todo en segundo plano, colorea verde/rojo y va
-  mostrando el porcentaje acumulado. Se puede detener: el botón pasa a
-  "Deteniendo..." y para al acabar la foto en curso (una lectura no se corta a
-  medias; en Thorough sobre un BMP 4K son unos segundos).
+El resultado sale grande debajo de la lista: **OK** (verde, leyó todos los códigos
+que el modelo espera), **PARCIAL** (ámbar, algunos) o **NG** (rojo, ninguno), con el
+detalle de cada código. La fila de la lista queda del mismo color y el resultado se
+recuerda: volver a una foto ya inspeccionada lo enseña sin releer. Cambiar el modelo
+o sus zonas borra esos resultados, porque ya no valen.
 
-La ventana no se congela: la lectura de la foto seleccionada va en segundo plano, y
-vaciar el panel de miniaturas al cambiar de foto es de una vez. Antes, con ~650
+**La escalera en vivo.** Cada variante que prueba el lector —gris, contraste,
+unsharp, ×3 otsu, ×12 adaptG31, los recortes del localizador— aparece como miniatura
+según se calcula, numerada; la que lee se marca en verde. Se desactiva en
+Ver → Mostrar escalera. `ponytail:` se enseñan las primeras 200 y, después, sólo las
+que leen: una JPG da ~1150 pasos y tantas miniaturas ahogaban la ventana.
+
+**Zoom** en la vista: rueda (centrado en el cursor), arrastrar para mover, Ctrl+0
+para reiniciar. Por encima de 2.5× pinta píxel a píxel, para ver el símbolo tal cual.
+
+La ventana no se congela: leer y abrir fotos va en segundo plano. Antes, con ~650
 miniaturas, cambiar de foto congelaba la ventana **73 s** (se vaciaban una a una,
 recolocando todas las demás cada vez) y por eso "Detener" no respondía; ahora, 0.5 s.
 
-### Receta: origen + áreas relativas
+### Modelos
+
+Un **modelo** es lo que se guarda por número de parte: cómo leer (esfuerzo, cuántos
+códigos esperar, solo formatos conocidos, solo dentro de las zonas) y, si se
+marcaron, el ancla y las zonas. Se elige en la barra (**Modelo:**); el título dice
+cuál está activo y lleva `*` si tiene cambios sin guardar. Guardar es Ctrl+S, la
+primera vez pide nombre (propone el prefijo del archivo, p. ej. `EBR80757432`).
+
+Cada modelo es una carpeta dentro de la carpeta de modelos
+(`Documentos\Ilsan DataMatrix\Modelos` por defecto) con `modelo.json` y, si tiene
+zonas, `zonas.receta`. Modelo → Importar receta… trae un `.receta` de antes.
+
+### Configuración (Ctrl+,)
+
+Dos pestañas. **Modelo**: esfuerzo (Fast / Balanced / Thorough), códigos esperados
+—en cuanto los junta, el lector para—, solo formatos conocidos y **solo dentro de las
+zonas**. **General**: carpeta de modelos, registro de lecturas y su carpeta, escalera
+y su ritmo, y reabrir la última carpeta al arrancar. Las preferencias viven en
+`%APPDATA%\Ilsan.DataMatrix\inspector.json`.
+
+### Registro de lecturas
+
+Cada inspección (foto o carpeta) añade una fila a
+`Documentos\Ilsan DataMatrix\Registros\lecturas_AAAAMMDD.csv`: fecha, modo, modelo,
+archivo, resultado, leídos/esperados, códigos, formatos, variante, ms y ruta. Separado
+por `;` y entre comillas, con BOM, para que Excel lo abra tal cual (la TRAZA lleva `;`
+dentro y sigue en una sola columna). Ver → Abrir carpeta de registros.
+
+### Ancla y zonas
 
 En vez de buscar el código en toda la placa, se marca un **ancla** y **una o varias
-áreas** donde viven los códigos, *relativas a ella*. En cada foto se busca el ancla
-por correlación y las áreas se desplazan con ella — así siguen a la placa aunque
+zonas** donde viven los códigos, *relativas a ella*. En cada foto se busca el ancla
+por correlación y las zonas se desplazan con ella — así siguen a la placa aunque
 llegue corrida en la cinta.
 
-Varias áreas porque los códigos de una placa suelen estar separados: el SERIAL en la
-etiqueta y la TRAZA impresa en otra zona.
+1. **⚓ Marcar ancla** → arrastrar sobre un detalle que siempre esté y siempre igual
+   (un conector, un componente, una serigrafía). Sale en azul, y queda lista para
+   marcar la primera zona.
+2. Arrastrar sobre la zona de un código. Sale en amarillo, numerada.
+   **▭ Añadir zona** para cada código más. Esc cancela.
+3. **Borrar zonas** vuelve a buscar en toda la imagen; **Usar zonas** las activa o
+   desactiva para comparar. Ctrl+S las guarda con el modelo.
 
-1. **"1. Marcar origen"** → arrastrar sobre un detalle que siempre esté y siempre
-   igual (un conector, un componente, una serigrafía). Sale en azul.
-2. **"2. Anadir area"** → arrastrar sobre la zona de un código. Sale en amarillo,
-   numerada. **Repetir** para cada zona; se acumulan.
-3. **"Limpiar"** borra la receta y vuelve a buscar en toda la imagen.
-4. **"Guardar"** deja un `.receta` (un solo archivo: plantilla + rectángulos).
-   **"Cargar"** lo recupera. La casilla **"Usar receta"** la activa o desactiva
-   para comparar.
-
-Las zonas se recorren en orden hasta juntar `MaxCodes`, así que conviene poner
-primero la del código que más importa.
+Las zonas se recorren en orden hasta juntar los códigos esperados, así que conviene
+poner primero la del código que más importa.
 
 **Cuándo busca fuera de las zonas.** Por defecto sí lo hace, en dos casos:
-el ancla no se encuentra (no hay zonas que aplicar), o las zonas no dan nada
-(`RoiFallback`). Ambos suben la tasa, pero confunden al ajustar una receta. La
-casilla **"Solo dentro de las zonas"** los desactiva: sin ancla no lee nada, y lo
-que caiga fuera se ignora. Úsala para afinar la receta y quítala en producción.
+el ancla no se encuentra, o las zonas no dan nada (`RoiFallback`). Ambos suben la
+tasa, pero confunden al ajustar. **Solo dentro de las zonas** (en Configuración) los
+desactiva: sin ancla no lee nada, y lo que caiga fuera se ignora. Úsala para afinar
+el modelo y quítala en producción.
 
 En las miniaturas se distingue: llevan `zona N ·` delante cuando la búsqueda es
-dentro de una zona, y no llevan nada cuando se está recorriendo la imagen entera.
+dentro de una zona, y `fuera de las zonas ·` en la búsqueda de rescate.
 
 También desde consola, para lotes sin interfaz (admite varias áreas):
 
@@ -248,8 +272,8 @@ no es la que se ejecuta. `Trace()` también recorre libdmtx (como último paso) 
 búsqueda fuera de las zonas (`RoiFallback`); el caso 14 lo verifica. Única diferencia
 a propósito: el nivel 5 sólo se traza si la zona no dio nada.
 
-Mientras corre "Escanear carpeta", los botones de receta quedan desactivados: el
-escaneo usa la receta desde otro hilo, y liberarla a mitad podía tumbar el programa.
+Mientras corre "Inspeccionar carpeta", el modelo y las zonas quedan bloqueados: el
+escaneo los usa desde otro hilo, y liberarlos a mitad podía tumbar el programa.
 
 ## Probar
 
