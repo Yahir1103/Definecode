@@ -63,11 +63,16 @@ public sealed class Fiducial : IDisposable
 
     /// <summary>
     /// Busca el ancla y devuelve TODAS las areas ya desplazadas.
-    /// Lista vacia si el ancla no aparece con suficiente correlacion.
+    /// Lista vacía si el ancla no aparece. Una zona fuera de cuadro conserva
+    /// su índice con un rectángulo vacío para no desplazar los perfiles.
     /// </summary>
-    public List<Rect> Locate(Mat image, out double score)
+    public List<Rect> Locate(Mat image, out double score) => Locate(image, out score, out _);
+
+    /// <summary>También devuelve el origen observado para aprender desplazamientos relativos.</summary>
+    public List<Rect> Locate(Mat image, out double score, out Point? anchor)
     {
         score = 0;
+        anchor = null;
         ArgumentNullException.ThrowIfNull(image);
         var areas = new List<Rect>();
         if (image.Width < Template.Width || image.Height < Template.Height)
@@ -81,13 +86,13 @@ public sealed class Fiducial : IDisposable
         if (best < MinScore)
             return areas;
 
+        anchor = at;
         int dx = at.X - Anchor.X, dy = at.Y - Anchor.Y;
         var bounds = new Rect(0, 0, image.Width, image.Height);
         foreach (var area in SearchAreas)
         {
             var shifted = new Rect(area.X + dx, area.Y + dy, area.Width, area.Height).Intersect(bounds);
-            if (shifted.Width > 0 && shifted.Height > 0)
-                areas.Add(shifted);
+            areas.Add(shifted.Width > 0 && shifted.Height > 0 ? shifted : default);
         }
         return areas;
     }

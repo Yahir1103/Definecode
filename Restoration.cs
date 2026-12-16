@@ -23,7 +23,25 @@ public enum Effort
 /// <param name="Label">De donde salio, para diagnostico ("unsharp x2 otsu").</param>
 /// <param name="Scale">Factor aplicado; se usa para mapear esquinas de vuelta.</param>
 /// <param name="TryGlobal">Si vale la pena gastar tambien un pase con binarizador global.</param>
-public readonly record struct Variant(Mat Image, string Label, double Scale, bool TryGlobal);
+public readonly record struct Variant(Mat Image, string Label, double Scale, bool TryGlobal)
+{
+    public string Interpolation { get; init; } = Scale > 1 ? "Cubic" : "None";
+    public double RotationDeg { get; init; }
+
+    /// <summary>Deshace el giro y el aumento antes de sumar el origen del recorte.</summary>
+    public Point Map(Point point, Rect roi)
+    {
+        if (RotationDeg == 0)
+            return new Point((int)(point.X / Scale) + roi.X, (int)(point.Y / Scale) + roi.Y);
+
+        double angle = RotationDeg * Math.PI / 180;
+        double cx = Image.Width / 2.0, cy = Image.Height / 2.0;
+        double dx = point.X - cx, dy = point.Y - cy;
+        double x = cx + Math.Cos(angle) * dx - Math.Sin(angle) * dy;
+        double y = cy + Math.Sin(angle) * dx + Math.Cos(angle) * dy;
+        return new Point((int)Math.Round(x / Scale) + roi.X, (int)Math.Round(y / Scale) + roi.Y);
+    }
+}
 
 /// <summary>
 /// Escalera de restauracion de imagen para Data Matrix dañados o borrosos.
@@ -49,9 +67,7 @@ public static class Restoration
         yield return new Variant(gray, "gris", 1.0, TryGlobal: true);
 
         // Nivel 2 — contraste local, aun resolucion nativa.
-        using var clahe = new Mat();
-        using (var op = Cv2.CreateCLAHE(2.0, new Size(8, 8)))
-            op.Apply(gray, clahe);
+        using var clahe = Contrast(gray);
         yield return new Variant(clahe, "contraste", 1.0, TryGlobal: true);
 
         if (effort == Effort.Fast)
@@ -91,6 +107,73 @@ public static class Restoration
                     yield return variant;
             }
         }
+    }
+
+    /// <summary>Reproduce una sola combinación, tanto al medirla como al leer con un perfil.</summary>
+    internal static IEnumerable<Variant> Trained(Mat gray, FilterPlan plan)
+    {
+        // Los perfiles también pueden venir de un modelo editado a mano.
+        if (plan.Scale is not (>= 1 and <= 12) || Math.Max(gray.Width, gray.Height) * plan.Scale > MaxUpscaleDim
+            || plan.RotationDeg is not (>= -45 and <= 45) || string.IsNullOrEmpty(plan.Filter))
+            yield break;
+        var interpolation = plan.Interpolation switch
+        {
+            "Linear" => InterpolationFlags.Linear,
+            "Nearest" => InterpolationFlags.Nearest,
+            _ => InterpolationFlags.Cubic,
+        };
+        if (plan.Interpolation != (plan.Scale == 1 && plan.RotationDeg == 0 ? "None" : interpolation.ToString()))
+            yield break;
+
+        string source = plan.Filter.StartsWith("unsharp fuerte", StringComparison.Ordinal)
+            ? "unsharp fuerte" : plan.Filter.Split(' ', 2)[0];
+        using var original = source switch
+        {
+            "gris" => new Mat(gray, new Rect(0, 0, gray.Width, gray.Height)),
+            "contraste" => Contrast(gray),
+            "unsharp" => Unsharp(gray, 1.0, 1.8),
+            "unsharp fuerte" => Unsharp(gray, 2.5, 2.5),
+            _ => null,
+        };
+        if (original is null)
+            yield break;
+        using var resized = plan.Scale > 1 ? Resize(original, plan.Scale, interpolation) : null;
+        var prepared = resized ?? original;
+        using var rotated = plan.RotationDeg != 0 ? new Mat() : null;
+        if (rotated is not null)
+        {
+            var center = new Point2f(prepared.Width / 2f, prepared.Height / 2f);
+            using var matrix = Cv2.GetRotationMatrix2D(center, plan.RotationDeg, 1);
+            Cv2.WarpAffine(prepared, rotated, matrix, prepared.Size(), interpolation, BorderTypes.Replicate);
+            prepared = rotated;
+        }
+
+        string label = $"perfil · {plan.Filter} x{plan.Scale:0.##} {plan.Interpolation}"
+            + (plan.RotationDeg == 0 ? "" : $" {plan.RotationDeg:0.##}°");
+        Variant Ready(Mat mat) => new(mat, label, plan.Scale, TryGlobal: plan.Filter == source)
+        {
+            Interpolation = plan.Interpolation,
+            RotationDeg = plan.RotationDeg,
+        };
+        if (plan.Filter == source)
+        {
+            yield return Ready(prepared);
+            yield break;
+        }
+        foreach (var bin in Binarized(prepared, source, plan.Scale, Effort.Thorough))
+            if (bin.Label == plan.Filter)
+            {
+                yield return Ready(bin.Image);
+                yield break;
+            }
+    }
+
+    private static Mat Contrast(Mat gray)
+    {
+        var clahe = new Mat();
+        using var op = Cv2.CreateCLAHE(2.0, new Size(8, 8));
+        op.Apply(gray, clahe);
+        return clahe;
     }
 
     /// <summary>Umbralizados + cierre morfologico, que es lo que repara modulos rotos o debiles.</summary>
@@ -180,7 +263,7 @@ public static class Restoration
         return factor > 1.05 ? Math.Round(factor, 2) : 1.0;
     }
 
-    private static Mat Resize(Mat image, double scale)
+    private static Mat Resize(Mat image, double scale, InterpolationFlags interpolation = InterpolationFlags.Cubic)
     {
         if (scale <= 1.0)
             return image.Clone();
@@ -190,7 +273,53 @@ public static class Restoration
         // +1 punto — ruido, no mejora. Se queda en un solo paso. Correr AMBOS
         // caminos si daria +3.5 puntos (union 254/341), al doble de coste.
         var resized = new Mat();
-        Cv2.Resize(image, resized, new Size(0, 0), scale, scale, InterpolationFlags.Cubic);
+        Cv2.Resize(image, resized, new Size(0, 0), scale, scale, interpolation);
         return resized;
+    }
+
+    // Solo en recortes aprendidos. Deshacer un desenfoque gaussiano con
+    // regularización de Wiener. El resultado aún debe decodificarse con ECC.
+    internal static IEnumerable<Variant> Wiener(Mat gray, double blur)
+    {
+        double center = Math.Clamp(Math.Round(blur * 2) / 2, 1, 3);
+        foreach (double noise in new[] { 1e-3, 1e-4, 1e-5, 3e-5, 3e-6 })
+            foreach (double delta in new[] { 0.0, 0.2, 0.4, 0.1, 0.3, -0.2 })
+            {
+                double sigma = center + delta;
+                using var restored = Deblur(gray, sigma, noise);
+                string stage = $"perfil · Wiener σ {sigma:0.0} K {noise:G}";
+                yield return new Variant(restored, stage, 1, true);
+                using var enhanced = Contrast(restored);
+                yield return new Variant(enhanced, stage + " contraste", 1, true);
+            }
+    }
+
+    internal static Mat Deblur(Mat gray, double sigma, double noise)
+    {
+        using var padded = new Mat();
+        Cv2.CopyMakeBorder(gray, padded, 16, 16, 16, 16, BorderTypes.Reflect101);
+        int w = padded.Width, h = padded.Height;
+        var weights = new float[w * h];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                double u = (double)Math.Min(x, w - x) / w, v = (double)Math.Min(y, h - y) / h;
+                double g = Math.Exp(-2 * Math.PI * Math.PI * sigma * sigma * (u * u + v * v));
+                weights[y * w + x] = (float)(g * (1 + noise) / (g * g + noise));
+            }
+        using var kernel = new Mat(h, w, MatType.CV_32FC1);
+        kernel.SetArray(weights);
+        using var response = new Mat();
+        Cv2.Merge([kernel, kernel], response);
+        using var input = new Mat();
+        padded.ConvertTo(input, MatType.CV_32F);
+        using var spectrum = new Mat();
+        Cv2.Dft(input, spectrum, DftFlags.ComplexOutput);
+        Cv2.Multiply(spectrum, response, spectrum);
+        Cv2.Dft(spectrum, input, DftFlags.Inverse | DftFlags.RealOutput | DftFlags.Scale);
+        using var crop = new Mat(input, new Rect(16, 16, gray.Width, gray.Height));
+        var result = new Mat();
+        crop.ConvertTo(result, MatType.CV_8U);
+        return result;
     }
 }

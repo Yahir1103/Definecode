@@ -26,6 +26,8 @@ public static class SelfCheck
 
     private static int DecodeFiles(string[] args)
     {
+        if (args[0] == "--degradacion")
+            return DegradationChecks.Run(args[1..]);
         if (args[0] == "--locate")
             return DumpCandidates(args[1..]);
 
@@ -41,61 +43,76 @@ public static class SelfCheck
             return 0;
         }
 
-        // --receta <archivo> [modo] <imagenes...>
-        Fiducial? recipe = null;
-        if (args[0] == "--receta")
-        {
-            recipe = Fiducial.Load(args[1]);
-            args = args[2..];
-        }
-
-        // --max N: cuantos codigos se esperan. Al juntarlos, el lector para.
-        int maxCodes = 8;
-        if (args[0] == "--max")
-        {
-            maxCodes = int.Parse(args[1]);
-            args = args[2..];
-        }
-
-        // --formato "I{fecha}-{####}-{####};..." (repetible): lectura por formato en las zonas.
+        // Las opciones se aceptan en cualquier orden, también para el modo de calibración.
+        var paths = new List<string>();
         var formats = new List<string>();
-        while (args[0] == "--formato")
-        {
-            formats.Add(args[1]);
-            args = args[2..];
-        }
-
-        // Primer argumento opcional --fast/--balanced/--thorough, para poder medir
-        // en campo cuanto cuesta cada modo sobre las mismas fotos.
+        string? recipePath = null, part = null;
+        int? limit = null;
+        bool learn = false, verbose = false, grid = true;
         var effort = Effort.Thorough;
-        var paths = args;
-        if (args[0].StartsWith("--") && args[0] != "--aprender")
+        for (int i = 0; i < args.Length; i++)
         {
-            if (!Enum.TryParse(args[0][2..], ignoreCase: true, out effort))
+            switch (args[i])
             {
-                Console.WriteLine($"Modo desconocido '{args[0]}'. Usa --fast, --balanced o --thorough.");
-                return 2;
+                case "--receta" when i + 1 < args.Length: recipePath = args[++i]; break;
+                case "--parte" when i + 1 < args.Length: part = args[++i].ToUpperInvariant(); break;
+                case "--formato" when i + 1 < args.Length: formats.Add(args[++i]); break;
+                case "--max" when i + 1 < args.Length && int.TryParse(args[i + 1], out int n) && n > 0: limit = n; i++; break;
+                case "--fast": effort = Effort.Fast; break;
+                case "--balanced": effort = Effort.Balanced; break;
+                case "--thorough": effort = Effort.Thorough; break;
+                case "--aprender": learn = true; break;
+                case "--diagnostico": verbose = true; break;
+                case "--sin-rejilla": grid = false; break;
+                default:
+                    if (args[i].StartsWith("--"))
+                    {
+                        Console.Error.WriteLine($"Opción inválida o incompleta «{args[i]}».");
+                        return 2;
+                    }
+                    paths.Add(args[i]);
+                    break;
             }
-            paths = args[1..];
+        }
+        if (paths.Count == 0 || (part != null && (!BoardValidator.IsPart(part) || (limit ?? 2) != 2))
+            || (formats.Count > 0 && recipePath == null))
+        {
+            Console.Error.WriteLine("Se requieren fotos. --parte necesita una parte válida y dos códigos. --formato requiere --receta.");
+            return 2;
         }
 
-        // --aprender: en vez de decodificar, calibra con esas fotos (ver Learning).
-        if (paths.Length > 0 && paths[0] == "--aprender")
+        using var recipe = recipePath == null ? null : Fiducial.Load(recipePath);
+        ReaderOptions Options(Mat image, IReadOnlyList<string> learned)
         {
-            var report = Learning.Calibrate(paths[1..], (image, learned) => new ReaderOptions
+            Point? anchor = null;
+            var zones = recipe?.Locate(image, out _, out anchor);
+            return new ReaderOptions
             {
                 Effort = effort,
-                MaxCodes = maxCodes,
-                Rois = recipe?.Locate(image, out _) ?? (IReadOnlyList<Rect>)Array.Empty<Rect>(),
+                MaxCodes = limit ?? (part == null ? 8 : 2),
+                RequirePatternMatch = learn || part != null,
+                ExpectedPart = part,
+                Rois = zones ?? new List<Rect>(),
+                Anchor = anchor,
                 Learned = learned,
                 Formats = formats,
-            });
-            Console.WriteLine($"{report.Photos} foto(s). Codigos: {report.CodesBefore} antes, {report.CodesAfter} despues ({report.Lost} foto(s) con menos).");
-            Console.WriteLine($"Promedio: {report.MsBefore:0} ms -> {report.MsAfter:0} ms (cada foto con lo aprendido de las demas).");
+                ReconstructGrid = grid,
+            };
+        }
+        if (learn)
+        {
+            var report = Learning.Calibrate(paths, Options);
+            Console.WriteLine($"{report.Photos} foto(s). Códigos {report.CodesBefore} antes, {report.CodesAfter} después. Pérdidas en {report.Lost}, sustituciones en {report.Changed}.");
+            Console.WriteLine($"Promedio {report.MsBefore:0} ms -> {report.MsAfter:0} ms (cada foto con lo aprendido de las demás).");
             foreach (var (key, wins) in report.Wins)
                 Console.WriteLine($"  {wins,3}  {key}");
-            recipe?.Dispose();
-            return report.Lost == 0 ? 0 : 1;
+            foreach (var p in report.Profiles)
+            {
+                Console.WriteLine($"Zona {p.Zone} · {p.Pattern} {p.Symbology}, {p.Samples} muestras, lado {p.SizePx:0.0} px, {p.AngleDeg:0.0}°, centro ({p.OffsetX:0.0}, {p.OffsetY:0.0}) relativo a {(p.RelativeToAnchor ? "ancla" : "zona")}");
+                foreach (var c in p.Combinations)
+                    Console.WriteLine($"  {c.Filter} ×{c.Scale} {c.Interpolation} {c.RotationDeg}° {c.Successes}/{c.Attempts} ({c.SuccessRate:P1}) {c.MeanMs:0.00} ms");
+            }
+            return report.Lost == 0 && report.Changed == 0 ? 0 : 1;
         }
 
         int failures = 0;
@@ -104,24 +121,20 @@ public static class SelfCheck
             try
             {
                 using var image = Cv2.ImDecode(File.ReadAllBytes(path), ImreadModes.Color);
-                // Con receta el ancla se busca en cada foto: las zonas siguen a la placa.
-                IReadOnlyList<Rect> rois = recipe?.Locate(image, out _) ?? (IReadOnlyList<Rect>)Array.Empty<Rect>();
-
-                using var reader = new DataMatrixReader(new ReaderOptions
-                {
-                    Effort = effort,
-                    MaxCodes = maxCodes,
-                    RequirePatternMatch = false,   // en campo interesa ver TODO lo que hay
-                    Rois = rois,
-                    Formats = formats,
-                });
-                var results = reader.Read(image);
+                if (image.Empty())
+                    throw new IOException("No se pudo abrir la foto.");
+                using var reader = new DataMatrixReader(Options(image, Array.Empty<string>()));
+                var report = reader.Inspect(image);
+                var results = report.Results;
+                if (verbose)
+                    foreach (var d in report.Diagnostics)
+                        Console.WriteLine($"  {d.Kind} · zona {d.Zone} · {d.Format} · {d.Stage} · {d.Text} · {d.Reason}");
+                if (verbose || part != null || results.Any(r => r.IsInferred))
+                    Console.WriteLine($"{path} -> {report.Decision.Status} {report.Decision.Reason}");
                 if (results.Count == 0)
-                {
-                    Console.WriteLine($"{path} -> sin detecciones ({reader.LastMs:0} ms)");
+                    Console.WriteLine($"{path} -> {(report.Diagnostics.Count == 0 ? "sin detecciones" : "sin códigos aceptados")} ({reader.LastMs:0} ms)");
+                if (results.Count == 0 || ((part != null || results.Any(r => r.IsInferred)) && report.Decision.Status != "OK"))
                     failures++;
-                    continue;
-                }
                 foreach (var r in results)
                 {
                     // Caja del codigo: sirve para dibujar recetas sin abrir la interfaz.
@@ -136,7 +149,6 @@ public static class SelfCheck
                 failures++;
             }
         }
-        recipe?.Dispose();
         return failures == 0 ? 0 : 1;
     }
 
@@ -594,19 +606,32 @@ public static class SelfCheck
 
             using var guessed = new DataMatrixReader(new ReaderOptions
             {
-                Rois = zone, RoiFallback = false, Formats = new[] { "I{fecha}-{####}-{####};MAIN;EBR80757432;1;" },
+                Rois = zone,
+                RoiFallback = false,
+                Formats = new[] { "I{fecha}-{####}-{####};MAIN;EBR80757432;1;" },
             });
             var results = guessed.Read(photo);
             Assert(results.Count == 1 && results[0].Text == text, $"dedujo '{string.Join(" | ", results.Select(r => r.Text))}'");
             Assert(results[0].PatternName == "TRAZA" && results[0].Stage.StartsWith("zona 1 · formato") && results[0].Grade == 'F',
                 $"{results[0].PatternName} / {results[0].Stage} / nota {results[0].Grade}");
 
+            var evidence = results[0].Evidence!;
+            Assert(evidence is { Validation: ScaleCheck.Confirmed, OtherMargin: >= FormatDecoder.MinMargin, PitchPx: > 0, BlurPx: > 0 }
+                && evidence.Sensitivity.Length == evidence.Side * evidence.Side && evidence.Different.Any(d => d)
+                && evidence.Dark.Length == evidence.Sensitivity.Length, "falta el mapa de módulos");
+            var forcedCpu = FormatDecoder.DecodeWithOptions(photo, zone[0], [DataFormat.Parse("I{fecha}-{####}-{####};MAIN;EBR80757432;1;")],
+                new FormatOptions { UseGpu = false }, out var conflict);
+            Assert(conflict == null && forcedCpu?.Text == text && forcedCpu.Evidence?.Engine == "CPU"
+                && Math.Abs(forcedCpu.Margin - results[0].Margin!.Value) < 0.000001, "discrepancia entre motores");
             // Aprendido "zona 1 · formato": es lo PRIMERO que se prueba, no lo ultimo tras toda la escalera.
             string key = Learning.Rank(results).Single();
             Assert(key == "zona 1 · formato", $"aprendio '{key}'");
             using var learned = new DataMatrixReader(new ReaderOptions
             {
-                Rois = zone, RoiFallback = false, Formats = new[] { "I{fecha}-{####}-{####};MAIN;EBR80757432;1;" }, Learned = new[] { key },
+                Rois = zone,
+                RoiFallback = false,
+                Formats = new[] { "I{fecha}-{####}-{####};MAIN;EBR80757432;1;" },
+                Learned = new[] { key },
             });
             // Todos los pasos son la lectura por formato, explicada en imagenes, y solo el ultimo lee.
             var steps = learned.Trace(photo).Select(s => (s.Label, s.Text, s.Image.Width)).ToList();
@@ -618,7 +643,9 @@ public static class SelfCheck
             // El formato de abril (3 + 5 cifras) no encaja con este simbolo: no debe salir nada.
             using var wrong = new DataMatrixReader(new ReaderOptions
             {
-                Rois = zone, RoiFallback = false, Formats = new[] { "I{fecha}-0{##}-{#####};MAIN;EBR80757432;1;" },
+                Rois = zone,
+                RoiFallback = false,
+                Formats = new[] { "I{fecha}-0{##}-{#####};MAIN;EBR80757432;1;" },
             });
             Assert(wrong.Read(photo).Count == 0, "con el formato equivocado invento un codigo");
             LastStage = $"{results[0].Stage}, {guessed.LastMs:0} ms";
@@ -663,6 +690,166 @@ public static class SelfCheck
             LastStage = $"limpio A ({a.Contrast:P0}), desvaido {c.Grade} ({c.Contrast:P0})";
         });
 
+        Check("19. rejilla de QR y Data Matrix en perspectiva", GridChecks.Run);
+        Check("20. aprendizaje de geometría, interpolación, tiempos y aciertos", LearningChecks.Run);
+        Check("21. QR legible, rechazo por contenido y diagnóstico independiente por foto", () =>
+        {
+            const string foreign = "LOTE-QR-2026-001";
+            using var creator = new ZXingCpp.CreatorOptions(ZXingCpp.BarcodeFormat.QRCode);
+            using var barcode = new ZXingCpp.Barcode(foreign, creator);
+            using var options = new ZXingCpp.WriterOptions { Scale = 4, AddQuietZones = true };
+            using var pixels = barcode.ToImage(options);
+            using var qr = Mat.FromPixelData(pixels.Height, pixels.Width, MatType.CV_8UC1, pixels.ToArray());
+            var config = new ReaderOptions { UseLibDmtx = false, Effort = Effort.Fast, RescueSmallSymbols = false };
+            using var strict = new DataMatrixReader(config);
+            var rejected = strict.Inspect(qr);
+            Assert(rejected.Results.Count == 0 && rejected.Decision.Status == "RECHAZADO", "un QR ajeno consumió el cupo");
+            foreach (var kind in new[] { DiagnosticKind.Detected, DiagnosticKind.Decoded, DiagnosticKind.Rejected })
+                Assert(rejected.Diagnostics.Any(d => d.Kind == kind && d.Format == "QRCode"), $"sin diagnóstico {kind}");
+            Assert(rejected.Diagnostics.Count(d => d.Text == foreign && d.Kind == DiagnosticKind.Rejected) == 1, "rechazo duplicado");
+            using var blank = new Mat(80, 80, MatType.CV_8UC1, Scalar.White);
+            var empty = strict.Inspect(blank);
+            Assert(empty.Decision.Status == "NG" && empty.Diagnostics.Count == 0 && rejected.Diagnostics.Count >= 3, "diagnósticos mezclados");
+            using var open = new DataMatrixReader(config with { RequirePatternMatch = false });
+            var read = open.Inspect(qr);
+            Assert(read.Decision.Status == "OK" && read.Results.Single().Text == foreign, "falló el QR genérico");
+        });
+
+        Check("22. validación de pareja, fecha y parte del modelo, sin conexión externa", () =>
+        {
+            const string part = "EBR42005101";
+            var s = new CodeResult(Serial, "DataMatrix", "SERIAL", [], "gris", 1);
+            var t = new CodeResult(Traza, "DataMatrix", "TRAZA", [], "gris", 1);
+            var inferred = t with { IsInferred = true, Margin = 2.2 };
+            string Status(params CodeResult[] results) => BoardValidator.Evaluate(results, 2, part).Status;
+            Assert(Status(s, t) == "OK" && Status(t, s) == "OK", "pareja válida rechazada");
+            Assert(Status(s) == "PARCIAL" && Status(s, s with { Text = Serial[..^1] + "7" }) == "RECHAZADO", "dos seriales dieron OK");
+            Assert(Status(s, t with { Text = Traza.Replace(part, "EBR80757432") }) == "RECHAZADO", "la TRAZA era de otra parte");
+            Assert(Status(s, t with { Text = Traza.Replace("20250327", "20250230") }) == "RECHAZADO", "fecha inválida aceptada");
+            Assert(Status(s with { Trimmed = true }, t) == "RECHAZADO", "recorte silencioso");
+            Assert(BoardValidator.Evaluate([s, t], 2, "EBR80757432").Status == "RECHAZADO", "modelo equivocado");
+            Assert(Status(inferred) == "PENDIENTE" && Status(s, inferred) == "OK", "validación local de deducción");
+            Assert(Status(s, inferred with { Margin = 1.01 }) == "RECHAZADO", "margen insuficiente aceptado");
+        });
+
+        Check("23. zona parcial se recupera sin mezclar otra placa ni saltarse el modo estricto", () =>
+        {
+            using var a = Encode(Serial);
+            using var b = Encode(Traza);
+            using var wrong = Encode("EBR80757432922604230935");
+            using var frame = new Mat(300, 840, a.Type(), Scalar.White);
+            void Place(Mat code, int x)
+            {
+                using var slot = new Mat(frame, new Rect(x, 60, code.Width, code.Height));
+                code.CopyTo(slot);
+            }
+            Place(wrong, 20);
+            Place(a, 280);
+            Place(b, 540);
+            var config = new ReaderOptions
+            {
+                ExpectedPart = "EBR42005101",
+                MaxCodes = 2,
+                Effort = Effort.Fast,
+                Rois = [new Rect(5, 10, 190, 240), new Rect(260, 10, 190, 240),
+                    new Rect(540, 60, b.Width / 2, b.Height)],
+                UseLibDmtx = false,
+                RescueSmallSymbols = false,
+                ReconstructGrid = false,
+            };
+            using var strict = new DataMatrixReader(config with { RoiFallback = false });
+            var partial = strict.Inspect(frame);
+            Assert(partial.Results.Single().Text == Serial && partial.Decision.Status == "RECHAZADO", "zona ajena válida o escape del ROI");
+            using var retry = new DataMatrixReader(config);
+            var recovered = retry.Inspect(frame);
+            Assert(recovered.Decision.Status == "OK" && recovered.Results.Any(r => r.Text == Traza), "no se completó la pareja");
+            Assert(recovered.Diagnostics.Any(d => d.Zone == 1 && d.Kind == DiagnosticKind.Rejected), "no informó la placa ajena");
+            using var tracer = new DataMatrixReader(config);
+            Assert(tracer.Trace(frame).Any(s => s.Text == Traza), "el rescate no aparece en Trace");
+            using var none = new DataMatrixReader(config with { Rois = [default], RoiFallback = false });
+            Assert(none.Read(frame).Count == 0, "una zona vacía activó la búsqueda completa");
+        });
+        Check("24. ejecutar un modelo guardado sin interfaz y sin perder sus zonas", () =>
+        {
+            string folder = Directory.CreateTempSubdirectory("ilsan-model-").FullName;
+            string config = Path.Combine(folder, "modelo.json"), recipe = Path.Combine(folder, "zonas.receta");
+            try
+            {
+                using var a = Encode(Serial);
+                using var b = Encode(Traza);
+                using var frame = new Mat(320, 650, a.Type(), Scalar.White);
+                using (var slot = new Mat(frame, new Rect(50, 70, a.Width, a.Height))) a.CopyTo(slot);
+                using (var slot = new Mat(frame, new Rect(360, 70, b.Width, b.Height))) b.CopyTo(slot);
+                File.WriteAllText(config, """{"Effort":"Fast","OnlyZones":true,"MaxCodes":2,"ExpectedPart":"EBR42005101"}""");
+                using var zones = new Fiducial(frame, new Rect(50, 70, a.Width, a.Height),
+                    [new Rect(25, 45, 220, 230), new Rect(335, 45, 255, 235)]);
+                zones.Save(recipe);
+                using var model = InspectionModel.Load(folder);
+                Cv2.ImEncode(".png", frame, out byte[] encoded);
+                var report = model.Inspect(encoded);
+                Assert(report.Decision.Status == "OK" && report.Results[0].Zone == 1 && report.Results[1].Zone == 2,
+                    $"modelo en disco: {report.Decision.Reason}");
+            }
+            finally
+            {
+                File.Delete(recipe);
+                File.Delete(config);
+                Directory.Delete(folder);
+            }
+        });
+        Check("25. búsqueda ampliada sin repeticiones y con límite por campo", () =>
+        {
+            var seen = new HashSet<(int, int, int)>();
+            foreach (bool extra in new[] { false, true })
+            {
+                var plan = FormatDecoder.Plan(128, 256, 128, extra);
+                for (int i = 0; i < plan.Length; i += 3)
+                {
+                    int a = plan[i], b = plan[i + 1] - 128, c = plan[i + 2] - 384;
+                    Assert(a is >= 0 and < 128 && b is >= 0 and < 256 && c is >= 0 and < 128, "índice fuera del campo");
+                    Assert(seen.Add((a, b, c)), "combinación repetida");
+                    Assert(extra ? (a + 1) * (b + 1) * (c + 1) <= 4096 : Math.Max(a, Math.Max(b, c)) < 28, "candidato fuera de cuota");
+                }
+                Assert(seen.Count == (extra ? 99727 : 21952), "recuento de combinaciones");
+            }
+            Assert(FormatDecoder.Plan(10, 10, 10, true).Length == 0, "ampliación innecesaria");
+        });
+        Check("26. segunda escala ambigua, contradictoria y confirmada", () =>
+        {
+            var serial = new CodeResult(Serial, "DataMatrix", "SERIAL", [], "gris", 1);
+            string Verdict(int[]? next, double? margin)
+            {
+                var state = FormatDecoder.CompareScales([1, 2, 3], next, margin);
+                var evidence = new ModuleEvidence(10, new bool[100], new bool[100], new byte[100], 1, .5, 1, margin, .9, state, "CPU", 21952, false);
+                var t = new CodeResult(Traza, "DataMatrix", "TRAZA", [], "formato", 10) { Evidence = evidence, Margin = 2, IsInferred = true };
+                return BoardValidator.Evaluate([serial, t], 2, "EBR42005101").Status;
+            }
+            Assert(Verdict([1, 2, 3], 1.5) == "OK" && Verdict([1, 2, 3], 1.49) == "PENDIENTE", "umbral de margen");
+            Assert(Verdict([1, 2, 4], 2) == "RECHAZADO" && Verdict([1, 2, 4], 1.01) == "PENDIENTE", "conflicto");
+            Assert(Verdict(null, null) == "PENDIENTE" && Verdict([1, 2, 3], double.NaN) == "PENDIENTE", "escala ausente");
+        });
+        Check("27. degradaciones reproducibles en memoria y recuperación con Wiener", () =>
+        {
+            using var code = Encode(Serial);
+            using var bgr = new Mat();
+            Cv2.CvtColor(code, bgr, ColorConversionCodes.BGRA2BGR);
+            using var original = bgr.Clone();
+            foreach (string scenario in new[] { "Gauss 2 px", "Ruido 12", "JPEG 35" })
+            {
+                using var a = DegradationChecks.Degrade(bgr, scenario);
+                using var b = DegradationChecks.Degrade(bgr, scenario);
+                Assert(Cv2.Norm(a, b) == 0 && Cv2.Norm(a, bgr) > 0 && Cv2.Norm(original, bgr) == 0, "degradación no reproducible");
+            }
+            using var degraded = DegradationChecks.Degrade(bgr, "Gauss 2 px");
+            using var gray = new Mat();
+            Cv2.CvtColor(degraded, gray, ColorConversionCodes.BGR2GRAY);
+            using var clean = new Mat();
+            Cv2.CvtColor(bgr, clean, ColorConversionCodes.BGR2GRAY);
+            double sigma = FormatDecoder.EdgeBlur(gray);
+            Assert(sigma > FormatDecoder.EdgeBlur(clean), "no se identificó el desenfoque");
+            using var reader = new DataMatrixReader(new ReaderOptions { UseLibDmtx = false, Effort = Effort.Fast, RescueSmallSymbols = false, ReconstructGrid = false });
+            Assert(Restoration.Wiener(gray, sigma).Any(v => reader.Read(v.Image).Any(c => c.Text == Serial && !c.IsInferred)), "Wiener no recuperó el SERIAL");
+        });
         Console.WriteLine(failed == 0 ? "Todo OK" : $"{failed} fallo(s)");
         return failed == 0 ? 0 : 1;
     }

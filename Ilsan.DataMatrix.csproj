@@ -1,21 +1,33 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- ponytail: Exe solo para el self-check y la herramienta de decodificacion.
-       Un ensamblado Exe se referencia como libreria igual que un Library
-       (ProjectReference funciona). Cambiar a Library si algun dia estorba. -->
+  <!-- dotnet run conserva la herramienta de diagnóstico. El paquete de integración
+       se compila por separado, sin consola, interfaz ni pruebas. -->
   <PropertyGroup>
-    <OutputType>Exe</OutputType>
+    <OutputType Condition="'$(LibraryOnly)' != 'true'">Exe</OutputType>
     <!-- -windows porque OpenCvSharp4.Windows y System.Drawing (libdmtx) lo son de todos modos. -->
     <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Ilsan.DataMatrix</AssemblyName>
     <RootNamespace>Ilsan.DataMatrix</RootNamespace>
-    <StartupObject>Ilsan.DataMatrix.SelfCheck</StartupObject>
+    <StartupObject Condition="'$(LibraryOnly)' != 'true'">Ilsan.DataMatrix.SelfCheck</StartupObject>
     <!-- La lectura por formato son bucles numericos: sin optimizar va ~1.7x mas lenta,
          y el Inspector se suele lanzar en Debug. -->
     <Optimize>true</Optimize>
   </PropertyGroup>
+
+  <PropertyGroup Condition="'$(LibraryOnly)' == 'true'">
+    <OutputType>Library</OutputType>
+    <OutputPath>bin\Library\$(Configuration)\</OutputPath>
+    <IntermediateOutputPath>obj\Library\$(Configuration)\</IntermediateOutputPath>
+    <Description>Lector de Data Matrix y QR con reconstrucción de cuadrícula, perfiles por zona y validación local de placas.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(LibraryOnly)' == 'true'">
+    <Compile Remove="SelfCheck.cs;*Checks.cs" />
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
   <!-- Inspector/ es su propio proyecto; sin esto el glob **/*.cs se lo traga. -->
   <ItemGroup>

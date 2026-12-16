@@ -27,10 +27,23 @@ public sealed record CodeResult(
 
     /// <summary>Contraste del simbolo en la foto, 0 a 1 (NaN si no se pudo medir).</summary>
     public double Contrast { get; init; } = double.NaN;
+
+    public int Zone { get; init; }
+    public double Scale { get; init; } = 1;
+    public string Interpolation { get; init; } = "None";
+    public bool IsInferred { get; init; }
+    public double? Margin { get; init; }
+    public ModuleEvidence? Evidence { get; init; }
 }
 
-public sealed class ReaderOptions
+public sealed record ReaderOptions
 {
+    /// <summary>Con parte explícita se exige un SERIAL y una TRAZA de esa placa.</summary>
+    public string? ExpectedPart { get; init; }
+    public bool ReconstructGrid { get; init; } = true;
+    public IReadOnlyList<ZoneProfile> Profiles { get; init; } = Array.Empty<ZoneProfile>();
+    public Point? Anchor { get; init; }
+
     /// <summary>Patrones aceptados. Lista vacia = no se filtra ni se etiqueta nada.</summary>
     public IReadOnlyList<CodePattern> Patterns { get; init; } = CodePatterns.Mes;
 
@@ -71,7 +84,8 @@ public sealed class ReaderOptions
     }
 
     /// <summary>
-    /// Si el ROI no dio nada, reintentar sobre la imagen completa. true (default)
+    /// Si el ROI no dio nada, reintentar sobre la imagen completa. Con ExpectedPart
+    /// también se recupera la zona pendiente de una pareja. true (default)
     /// trata el ROI como acelerador; false, como filtro estricto — solo tiene
     /// sentido si el ROI existe para EXCLUIR codigos vecinos.
     /// </summary>
@@ -93,11 +107,13 @@ public sealed class ReaderOptions
     public IReadOnlyList<string> Learned { get; init; } = Array.Empty<string>();
 
     /// <summary>
-    /// Lectura por formato (ver <see cref="FormatDecoder"/> y <see cref="DataFormat"/>):
-    /// si una ZONA termina sin codigo, se deduce cual de los textos que permite el
-    /// formato explica la imagen. Para codigos de ~1 px por modulo, que no se pueden
-    /// leer. Vacio = apagado. Solo con <see cref="Rois"/>: en la foto entera no hay
-    /// donde buscar. Cuesta ~0.5 s si lo encuentra y ~2.5 s por zona y formato si no.
+    /// Control de desenfoque, búsqueda de candidatos, aceleración y validación entre escalas.
+    /// </summary>
+    public FormatOptions FormatOptions { get; init; } = new();
+
+    /// <summary>
+    /// Plantillas de Data Matrix. La deducción requiere una zona de búsqueda o
+    /// un perfil absoluto aprendido para TRAZA. Una lista vacía la desactiva.
     /// </summary>
     public IReadOnlyList<string> Formats { get; init; } = Array.Empty<string>();
 }
@@ -123,6 +139,9 @@ public sealed class DataMatrixReader : IDisposable
     public string LastStage { get; private set; } = "-";
     public double LastMs { get; private set; }
 
+    private readonly List<ReadDiagnostic> _diagnostics = new();
+    public IReadOnlyList<ReadDiagnostic> Diagnostics => _diagnostics;
+
     public DataMatrixReader(ReaderOptions? options = null)
     {
         _options = options ?? new ReaderOptions();
@@ -133,6 +152,7 @@ public sealed class DataMatrixReader : IDisposable
             Formats = new BarcodeFormats(new[] { BarcodeFormat.DataMatrix, BarcodeFormat.QRCode }),
             TryRotate = true,
             TryInvert = true,
+            ReturnErrors = true,   // informa símbolos localizados sin texto válido
             TryDownscale = true,   // piramide interna de ZXing: esta si, ver Restoration
             TextMode = TextMode.HRI,
             IsPure = false,
@@ -167,88 +187,132 @@ public sealed class DataMatrixReader : IDisposable
         ArgumentNullException.ThrowIfNull(image);
         var watch = Stopwatch.StartNew();
         DecodeCalls++;
-
-        var full = new Rect(0, 0, image.Width, image.Height);
-        int maxCodes = Math.Max(1, _options.MaxCodes);
-        var areas = _options.Rois
-            .Select(r => r.Intersect(full))
-            .Where(r => r.Width > 0 && r.Height > 0)
-            .ToList();
-        if (areas.Count == 0)
-            areas.Add(full);
-
         var found = new Dictionary<string, CodeResult>();
-        string stage = NoHits;
-        bool zoned = _options.Rois.Count > 0;
-        var done = new bool[areas.Count];
+        foreach (var _ in Scan(image, found, trace: false)) { }
+        var graded = found.Values.Select(r => Graded(image, r)).ToList();
+        LastMs = watch.Elapsed.TotalMilliseconds;
+        if (graded.Count > 0)
+            Hits++;
+        return graded.Select(r => r with { ElapsedMs = LastMs }).ToList();
+    }
 
-        // Con lo aprendido, dos pasadas: primero solo esas variantes y, si aun
-        // faltan codigos, el RESTO de la escalera (no se repite nada).
+    /// <summary>Lectura, diagnósticos y veredicto local en una sola llamada. No requiere el Inspector.</summary>
+    public InspectionReport Inspect(Mat image) => Report(Read(image));
+    public InspectionReport Inspect(string path) => Report(Read(path));
+    public InspectionReport Inspect(ReadOnlySpan<byte> encoded) => Report(Read(encoded));
+
+    private InspectionReport Report(IReadOnlyList<CodeResult> results)
+    {
+        var diagnostics = _diagnostics.ToArray();
+        return new(results, diagnostics, BoardValidator.Evaluate(results, _options.MaxCodes,
+            _options.ExpectedPart, diagnostics), LastStage, LastMs);
+    }
+
+    /// <summary>Los pasos usan imágenes prestadas, válidas hasta avanzar el enumerador.</summary>
+    public IEnumerable<TraceStep> Trace(Mat image) => Scan(image, new(), trace: true);
+
+    // Un solo recorrido para la interfaz y la librería. Las ilustraciones de formato
+    // solo se solicitan al trazar. Una zona inválida no debe convertirse en el frame entero.
+    private IEnumerable<TraceStep> Scan(Mat image, Dictionary<string, CodeResult> found, bool trace)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        LastStage = NoHits;
+        _diagnostics.Clear();
+        _seen.Clear();
+        bool zoned = _options.Rois.Count != 0;
+        var full = new Rect(0, 0, image.Width, image.Height);
+        var areas = zoned ? _options.Rois.Select(r => r.Intersect(full)).ToArray() : new[] { full };
+        int maxCodes = Math.Max(1, _options.MaxCodes);
+        var done = new bool[areas.Length];
         foreach (bool? pass in Passes)
         {
-            for (int i = 0; i < areas.Count && found.Count < maxCodes; i++)
+            for (int i = 0; i < areas.Length && found.Count < maxCodes; i++)
             {
-                if (done[i])
+                if (done[i] || areas[i].Width <= 0 || areas[i].Height <= 0)
                     continue;
-                // Con zonas explicitas, cada zona para en cuanto da UN codigo: se
-                // dibuja una zona por codigo, asi que seguir rascando la misma zona
-                // es trabajo tirado (y arriesga leer algo que no toca). Sin zonas,
-                // el unico tope es MaxCodes.
+                string prefix = (pass == true ? "aprendido · " : "") + (zoned ? $"zona {i + 1} · " : "");
                 int before = found.Count;
-                int stopAt = zoned ? Math.Min(found.Count + 1, maxCodes) : maxCodes;
-                // Zona que se lee por formato (aprendido o puesto a mano): antes o
-                // despues de sus filtros segun donde este en la lista.
+                int stopAt = zoned ? Math.Min(before + 1, maxCodes) : maxCodes;
                 bool format = pass == true && FormatLearned(i);
-                if (format && FormatBeforeFilters(i) && FormatIn(image, i, areas[i], found) is { } first)
-                {
-                    done[i] = true;
-                    if (stage == NoHits)
-                        stage = first.Stage;
-                    continue;
-                }
-                ReadIn(image, areas[i], found, stopAt, ref stage, pass);
+                if (format && FormatBeforeFilters(i))
+                    foreach (var step in FormatSteps(image, i, areas[i], found, "aprendido · ", trace))
+                        yield return step;
+                if (found.Count == before)
+                    foreach (var step in ScanIn(image, areas[i], found, stopAt, prefix, pass, zoned ? i + 1 : 0, trace))
+                        yield return step;
+                if (format && found.Count == before && !FormatBeforeFilters(i))
+                    foreach (var step in FormatSteps(image, i, areas[i], found, "aprendido · ", trace))
+                        yield return step;
                 done[i] = zoned && found.Count > before;
-                if (format && !done[i] && !FormatBeforeFilters(i) && FormatIn(image, i, areas[i], found) is { } after)
-                {
-                    done[i] = true;
-                    if (stage == NoHits)
-                        stage = after.Stage;
-                }
             }
         }
 
-        // Ultimo recurso por zona, antes de rascar la foto entera: deducir por formato.
-        for (int i = 0; zoned && _formats.Count > 0 && i < areas.Count && found.Count < maxCodes; i++)
+        for (int i = 0; zoned && _formats.Count > 0 && i < areas.Length && found.Count < maxCodes; i++)
         {
-            if (!done[i] && !FormatLearned(i) && FormatIn(image, i, areas[i], found) is { } hit && stage == NoHits)
-                stage = hit.Stage;
+            if (done[i] || FormatLearned(i) || areas[i].Width <= 0 || areas[i].Height <= 0)
+                continue;
+            int before = found.Count;
+            foreach (var step in FormatSteps(image, i, areas[i], found, "", trace))
+                yield return step;
+            done[i] = found.Count > before;
         }
 
-        // Las zonas son un acelerador, no un filtro. Si no salio nada se mira el
-        // resto: medido, un ancla mal encontrada hacia perder 13-17 fotos de 341
-        // que sin zona si se leian. Poner RoiFallback=false solo si las zonas
-        // existen para EXCLUIR codigos vecinos, no para ir mas rapido.
-        if (found.Count == 0 && _options.RoiFallback && (areas.Count > 1 || areas[0] != full))
+        // Cuando no hay receta, sólo una TRAZA localizada por aprendizaje habilita la deducción.
+        // Se ejecuta después del lector directo y nunca si falta un ancla obligatoria.
+        if (!zoned && _formats.Count > 0 && found.Count < maxCodes && !found.Values.Any(c => c.PatternName == "TRAZA"))
         {
-            ReadIn(image, full, found, maxCodes, ref stage, pass: null);
-            if (found.Count > 0)
-                stage += " (fuera de las zonas)";
+            foreach (var profile in _options.Profiles.Where(p => p is { FormatRegion: true }))
+            {
+                var rect = profile.Area(image);
+                if (rect.Width < 12 || rect.Height < 12 || AlreadyRead(found, rect)) continue;
+                foreach (var step in FormatSteps(image, -1, rect, found, "perfil · ", trace, profile)) yield return step;
+                if (found.Count >= maxCodes || found.Values.Any(c => c.PatternName == "TRAZA")) break;
+            }
         }
 
-        var graded = found.Values.Select(r => Graded(image, r)).ToList();
-        LastMs = watch.Elapsed.TotalMilliseconds;
-        LastStage = stage;
-        if (found.Count > 0)
-            Hits++;
+        if (!zoned || !_options.RoiFallback || found.Count >= maxCodes)
+            yield break;
 
-        return graded.Select(r => r with { ElapsedMs = LastMs }).ToList();
+        // Si ya hay una lectura, ampliar solo la zona pendiente y exigir el otro
+        // tipo de código de la misma parte. No mezclar etiquetas en modo genérico.
+        bool paired = !string.IsNullOrEmpty(_options.ExpectedPart) && maxCodes == 2;
+        if (found.Count == 1 && paired)
+        {
+            for (int i = 0; i < areas.Length && found.Count < maxCodes; i++)
+            {
+                var box = areas[i];
+                if (done[i] || box.Width <= 0 || box.Height <= 0)
+                    continue;
+                foreach (int percent in new[] { 25, 50, 100 })
+                {
+                    int dx = (int)Math.Ceiling(box.Width * percent / 200.0);
+                    int dy = (int)Math.Ceiling(box.Height * percent / 200.0);
+                    var larger = new Rect(box.X - dx, box.Y - dy, box.Width + 2 * dx, box.Height + 2 * dy).Intersect(full);
+                    if (larger == full)
+                        break;
+                    foreach (var step in ScanIn(image, larger, found, maxCodes, $"zona {i + 1} +{percent}% · ",
+                        null, i + 1, trace, widen: true))
+                        yield return step;
+                    if (found.Count >= maxCodes)
+                        yield break;
+                }
+            }
+        }
+        if ((found.Count == 0 || paired) && (areas.Length > 1 || areas[0] != full))
+        {
+            int before = found.Count;
+            foreach (var step in ScanIn(image, full, found, maxCodes, "fuera de las zonas · ", null, 0, trace))
+                yield return step;
+            if (before == 0 && found.Count > 0)
+                LastStage += " (fuera de las zonas)";
+        }
     }
 
     private CodeResult Graded(Mat image, CodeResult result)
     {
         // libdmtx marca la zona entera, no el simbolo: su contraste no diria nada.
         double contrast = result.Stage == LibDmtx ? double.NaN : Quality.Contrast(image, result.Corners);
-        char reading = result.Stage.Contains(" · " + FormatStage) ? 'F'
+        char reading = result.IsInferred ? 'F'
             : result.Stage == "gris" ? 'A'
             : Probe(image, result);
         return result with { Contrast = contrast, Grade = Quality.Worst(reading, Quality.OfContrast(contrast)) };
@@ -275,123 +339,136 @@ public sealed class DataMatrixReader : IDisposable
             crop.CopyTo(gray);
         else
             Cv2.CvtColor(crop, gray, ColorConversionCodes.BGR2GRAY);
-        var probe = new Dictionary<string, CodeResult>();
         // Balanced da gris, contraste y unsharp a resolucion nativa antes de lo pesado.
         foreach (var variant in Restoration.Variants(gray, Effort.Balanced).Take(3))
         {
-            Collect(variant, box, probe, Binarizer.LocalAverage, 2);
-            Collect(variant, box, probe, Binarizer.GlobalHistogram, 2);
-            if (probe.ContainsKey(result.Text))
+            if (Matches(variant, box, result))
                 return variant.Label == "gris" ? 'A' : 'B';
-            probe.Clear();
         }
         return 'C';
     }
 
-    /// <summary>
-    /// Busca dentro de una zona, acumulando en <paramref name="found"/>.
-    /// Para cuando <paramref name="found"/> llega a <paramref name="stopAt"/>.
-    /// </summary>
-    private void ReadIn(Mat image, Rect rect, Dictionary<string, CodeResult> found, int stopAt, ref string stage, bool? pass)
+    private IEnumerable<TraceStep> ScanIn(Mat image, Rect rect, Dictionary<string, CodeResult> found,
+        int stopAt, string prefix, bool? pass, int zone, bool trace, bool widen = false)
     {
-        int maxCodes = Math.Max(1, stopAt);
-
-        using var crop = rect == new Rect(0, 0, image.Width, image.Height) ? image.Clone() : new Mat(image, rect);
+        using var crop = new Mat(image, rect);
         using var gray = new Mat();
         if (crop.Channels() == 1)
             crop.CopyTo(gray);
         else
             Cv2.CvtColor(crop, gray, ColorConversionCodes.BGR2GRAY);
 
-        // libdmtx arranca desde el inicio y corre en paralelo a ZXing sobre el
-        // mismo gris. Solo si aun no hay ningun codigo: es el unico caso en que
-        // su resultado se usa (ver abajo), p.ej. en la zona 2 ya no hace falta.
-        Task<List<CodeResult>>? dmtxTask = null;
-        if (_options.UseLibDmtx && found.Count == 0 && Allowed(LibDmtx, pass))
+        if (!widen && pass != false && _options.Profiles.Count != 0)
         {
-            var copy = gray.Clone();
-            int budgetMs = DmtxBudgetMs;
-            dmtxTask = Task.Run(() =>
+            foreach (var p in Learning.Preferred(gray, rect, zone, _options, r => AlreadyRead(found, r)))
             {
-                try { return DecodeWithLibDmtx(copy, rect, budgetMs, maxCodes); }
-                finally { copy.Dispose(); }
-            });
-        }
-
-        foreach (var variant in Ordered(Restoration.Variants(gray, _options.Effort), pass, ""))
-        {
-            Collect(variant, rect, found, Binarizer.LocalAverage, maxCodes);
-            if (variant.TryGlobal)
-                Collect(variant, rect, found, Binarizer.GlobalHistogram, maxCodes);
-
-            // Se guarda la PRIMERA variante que acerto: es la mas barata que funciono,
-            // que es el dato util. En Thorough el recorrido sigue, pero el stage no cambia.
-            if (found.Count > 0 && stage == NoHits)
-                stage = variant.Label;
-            // MaxCodes corta en TODOS los modos, tambien en Thorough: "thorough"
-            // significa probar variantes mas caras, no seguir leyendo de mas.
-            if (found.Count >= maxCodes)
-                break;
-        }
-
-        // Nivel de rescate: faltan codigos. Puede que el simbolo sea una mota que
-        // el localizador de ZXing no ve; se buscan candidatos por forma y se
-        // reintenta sobre cada uno ampliado. Con MaxCodes=1 (el default) esto solo
-        // corre si no salio nada; pedir varios codigos implica pagarlo siempre.
-        if (found.Count < maxCodes && _options.RescueSmallSymbols && RescueAllowed(pass))
-        {
-            foreach (var box in Locator.Candidates(gray))
-            {
-                var candidateRoi = new Rect(rect.X + box.X, rect.Y + box.Y, box.Width, box.Height);
-                if (AlreadyRead(found, candidateRoi))
+                if (AlreadyRead(found, p.Roi))
                     continue;
-                using var candidate = new Mat(gray, box);
-
-                int before = found.Count;
-                foreach (var variant in Ordered(Restoration.Variants(candidate, Effort.Thorough), pass, Located))
-                {
-                    Collect(variant, candidateRoi, found, Binarizer.LocalAverage, maxCodes, Located);
-                    if (variant.TryGlobal)
-                        Collect(variant, candidateRoi, found, Binarizer.GlobalHistogram, maxCodes, Located);
-                    if (found.Count > before)
-                        break;   // este candidato ya dio; pasar al siguiente
-                }
-
-                // ponytail: probado correr libdmtx tambien sobre cada candidato
-                // ampliado. Sobre 341 capturas reales aporto 2 lecturas y las DOS
-                // eran basura ("EBR29937092260618168763V35", "E96}6492021873H"),
-                // cero rescates buenos, y duplico el tiempo (871 -> 1694 ms).
-                // libdmtx se queda solo en la pasada del cuadro completo.
-
-                if (found.Count > 0 && stage == NoHits)
-                    stage = found.Count > before ? "localizado" : stage;
-                if (found.Count >= maxCodes)
-                    break;
+                yield return Step(p.Variant, prefix + p.Variant.Label, p.Roi, found, stopAt, zone);
+                if (found.Count >= stopAt)
+                    yield break;
             }
         }
 
-        // libdmtx SOLO entra si ZXing no saco nada. Comprobado: sobre un simbolo
-        // borroso devuelve lecturas corruptas que aun asi casan con el patron
-        // (EBR...922503310365 -> EBR...922503319369), y un serial falso con
-        // formato valido es peor que no leer. Su valor es rescatar el frame que
-        // ZXing no pudo leer, no competir con el que si pudo.
-        //
-        // Si ZXing ya leyo, ni se espera: la tarea acaba sola y libera su copia.
-        // Esperarla costaba su presupuesto entero (250 ms en Fast, 1500 en
-        // Thorough) en cada foto, para tirar el resultado.
-        // ponytail: la tarea huerfana sigue gastando CPU hasta su presupuesto. Si
-        // en lotes Thorough se apilan, arrancar libdmtx despues de ZXing, no en paralelo.
-        if (dmtxTask is not null && found.Count == 0)
+        // libdmtx no se usa para completar una pareja. El trabajador no escribe en
+        // el estado del lector y puede finalizar después del primer éxito de ZXing.
+        bool useDmtx = _options.UseLibDmtx && found.Count == 0 && Allowed(LibDmtx, pass);
+        Task<List<string>>? dmtx = null;
+        if (!trace && useDmtx)
         {
-            List<CodeResult> rescued;
-            try { rescued = dmtxTask.Result; }
-            catch (Exception) { rescued = new List<CodeResult>(); }
-
-            foreach (var result in rescued.Take(maxCodes))
-                found[result.Text] = result;
-            if (found.Count > 0)
-                stage = "libdmtx";
+            var copy = gray.Clone();
+            int budget = DmtxBudgetMs;
+            dmtx = Task.Run(() =>
+            {
+                using (copy)
+                    return DecodeWithLibDmtx(copy, budget, stopAt);
+            });
         }
+
+        foreach (var v in Ordered(Restoration.Variants(gray, widen ? Effort.Fast : _options.Effort), pass, ""))
+        {
+            yield return Step(v, prefix + v.Label, rect, found, stopAt, zone);
+            if (found.Count >= stopAt)
+                yield break;
+        }
+        if (widen)
+            yield break;
+
+        if (_options.RescueSmallSymbols && RescueAllowed(pass))
+        {
+            int index = 0;
+            foreach (var box in Locator.Candidates(gray))
+            {
+                index++;
+                var roi = new Rect(rect.X + box.X, rect.Y + box.Y, box.Width, box.Height);
+                if (AlreadyRead(found, roi))
+                    continue;
+                using var candidate = new Mat(gray, box);
+                int before = found.Count;
+                foreach (var v in Ordered(Restoration.Variants(candidate, Effort.Thorough), pass, Located))
+                {
+                    yield return Step(v, $"{prefix}cand {index} ({box.Width}x{box.Height}): {v.Label}", roi, found, stopAt, zone, Located);
+                    if (found.Count >= stopAt)
+                        yield break;
+                    if (found.Count > before)
+                        break;
+                }
+            }
+        }
+
+        if (_options.ReconstructGrid && !gray.Empty() && gray.Width >= 10 && gray.Height >= 10
+            && (pass != true || _options.Learned.Any(k => k.StartsWith("rejilla ", StringComparison.Ordinal))))
+        {
+            foreach (var grid in GridReconstruction.Candidates(gray))
+            {
+                string label = $"rejilla {grid.Symbology} {grid.Modules}x{grid.Modules}";
+                if (!Allowed(label, pass))
+                    continue;
+                var corners = grid.Corners.Select(p => new Point(p.X + rect.X, p.Y + rect.Y)).ToArray();
+                if (AlreadyRead(found, Cv2.BoundingRect(corners)))
+                    continue;
+                Note(DiagnosticKind.Detected, null, grid.Symbology, zone,
+                    $"Geometría de {grid.Modules} módulos, paso {grid.Pitch:0.00} px.", label);
+                var v = new Variant(grid.Image, label, 1.0, false) { Interpolation = "Subpixel" };
+                yield return Step(v, prefix + label, rect, found, stopAt, zone, "", corners, grid.Symbology);
+                if (found.Count >= stopAt)
+                    yield break;
+            }
+        }
+
+        if (useDmtx && found.Count == 0)
+        {
+            var raw = dmtx?.GetAwaiter().GetResult() ?? DecodeWithLibDmtx(gray, DmtxBudgetMs, stopAt);
+            var corners = new[] { rect.TopLeft, new Point(rect.Right, rect.Y), rect.BottomRight, new Point(rect.X, rect.Bottom) };
+            foreach (string text in raw)
+            {
+                if (found.Count >= stopAt)
+                    break;
+                Add(new CodeResult(text, "DataMatrix", null, corners, LibDmtx, 0) { Zone = zone }, found);
+            }
+            yield return new TraceStep(prefix + LibDmtx, gray, 1, found.Keys.FirstOrDefault());
+        }
+    }
+
+    private TraceStep Step(Variant variant, string label, Rect roi, Dictionary<string, CodeResult> found,
+        int stopAt, int zone, string stagePrefix = "", Point[]? gridCorners = null, string? gridFormat = null)
+    {
+        int before = found.Count;
+        Collect(variant, roi, found, Binarizer.LocalAverage, stopAt, zone, stagePrefix, gridCorners, gridFormat);
+        if (variant.TryGlobal)
+            Collect(variant, roi, found, Binarizer.GlobalHistogram, stopAt, zone, stagePrefix);
+        string? text = found.Count > before ? found.Keys.Skip(before).First() : null;
+        return new TraceStep(label, variant.Image, variant.Scale, text);
+    }
+
+    // La calibración y la nota prueban un recorte aislado sin contaminar el diagnóstico de la captura.
+    internal bool Matches(Variant variant, Rect roi, CodeResult expected)
+    {
+        var probe = new Dictionary<string, CodeResult>();
+        Collect(variant, roi, probe, Binarizer.LocalAverage, 4, probe: true);
+        if (variant.TryGlobal && !probe.ContainsKey(expected.Text))
+            Collect(variant, roi, probe, Binarizer.GlobalHistogram, 4, probe: true);
+        return probe.TryGetValue(expected.Text, out var match) && match.Format == expected.Format;
     }
 
     private int DmtxBudgetMs => _options.Effort == Effort.Thorough ? 1500 : 250;
@@ -403,17 +480,33 @@ public sealed class DataMatrixReader : IDisposable
     /// formato (2.4×)": es una deduccion, y quien la vea tiene que saber cuanto
     /// destaco. Y lleva la zona: se aprende por zona (ver <see cref="FormatLearned"/>).
     /// </summary>
-    private CodeResult? FormatIn(Mat image, int index, Rect zone, Dictionary<string, CodeResult> found, List<(string Label, Mat Image)>? pictures = null)
+    private CodeResult? FormatIn(Mat image, int index, Rect zone, Dictionary<string, CodeResult> found, List<(string Label, Mat Image)>? pictures = null, ZoneProfile? profile = null)
     {
-        var guess = FormatDecoder.Decode(image, zone, _formats, pictures);
-        if (guess is null || !Accept(guess.Text, out string? patternName, out string text, out bool trimmed) || found.ContainsKey(text))
+        profile ??= _options.Profiles.FirstOrDefault(p => p is { Pattern: "TRAZA", Symbology: "DataMatrix" } && p.Zone == index + 1);
+        var options = _options.FormatOptions with { Profile = profile ?? _options.FormatOptions.Profile };
+        var guess = FormatDecoder.Decode(image, zone, _formats, pictures, out var conflict, options);
+        if (conflict != null)
+            Note(DiagnosticKind.Rejected, null, "DataMatrix", index + 1, conflict, FormatKey(index));
+        if (guess is null)
             return null;
-        var result = new CodeResult(text, "DataMatrix", patternName, guess.Corners, $"{FormatKey(index)} ({guess.Margin:0.0}×)", 0, trimmed);
-        found[text] = result;
-        return result;
+        var result = new CodeResult(guess.Text, "DataMatrix", null, guess.Corners, $"{FormatKey(index)} ({guess.Margin:0.0}×)", 0)
+        {
+            IsInferred = true,
+            Margin = guess.Margin,
+            Zone = index + 1,
+            Interpolation = "Subpixel",
+            Evidence = guess.Evidence,
+            Scale = guess.Evidence?.Scale ?? 1,
+        };
+        if (!zone.Contains(new Point(guess.Corners.Average(c => c.X), guess.Corners.Average(c => c.Y))))
+        {
+            Note(DiagnosticKind.Rejected, guess.Text, result.Format, result.Zone, "La deducción cae fuera de su zona.", result.Stage);
+            return null;
+        }
+        return Add(result, found);
     }
 
-    private static string FormatKey(int zone) => $"zona {zone + 1} · {FormatStage}";
+    private static string FormatKey(int zone) => zone < 0 ? "perfil · formato" : $"zona {zone + 1} · {FormatStage}";
 
     /// <summary>
     /// Aprendido que esta zona se lee por formato: se prueba en la pasada de lo
@@ -426,7 +519,8 @@ public sealed class DataMatrixReader : IDisposable
     private bool FormatBeforeFilters(int zone) =>
         _options.Learned.TakeWhile(k => k != FormatKey(zone)).All(k => k.EndsWith(" · " + FormatStage));
 
-    private static bool IsZoneFilter(string key) => !key.StartsWith(Located) && key != LibDmtx && !key.EndsWith(" · " + FormatStage);
+    private static bool IsZoneFilter(string key) => !key.StartsWith(Located) && key != LibDmtx
+        && !key.EndsWith(" · " + FormatStage) && !key.StartsWith("rejilla ") && !key.StartsWith("perfil · ");
 
     /// <summary>
     /// Las variantes de una pasada. En la de lo aprendido, en el orden de
@@ -493,90 +587,18 @@ public sealed class DataMatrixReader : IDisposable
     /// <param name="Image">Valida SOLO hasta la siguiente iteracion.</param>
     public readonly record struct TraceStep(string Label, Mat Image, double Scale, string? Text);
 
-    /// <summary>
-    /// Recorre la MISMA escalera que <see cref="Read(Mat)"/> pero sin cortar al
-    /// primer acierto, devolviendo cada variante con lo que sacó. Es para ver por
-    /// qué una foto se lee o no; el pipeline es uno solo, esto no lo duplica.
-    /// </summary>
-    public IEnumerable<TraceStep> Trace(Mat image)
-    {
-        ArgumentNullException.ThrowIfNull(image);
-        var full = new Rect(0, 0, image.Width, image.Height);
-        var areas = _options.Rois
-            .Select(r => r.Intersect(full))
-            .Where(r => r.Width > 0 && r.Height > 0)
-            .ToList();
-        if (areas.Count == 0)
-            areas.Add(full);
-
-        var found = new Dictionary<string, CodeResult>();
-        int maxCodes = Math.Max(1, _options.MaxCodes);
-
-        // Se trazan TODAS las zonas, no solo la primera: si la segunda no da nada,
-        // hay que poder ver por que en vez de quedarse a oscuras. Y se etiquetan
-        // aunque sea una sola, para que se distinga de una busqueda sin zonas.
-        bool zoned = _options.Rois.Count > 0;
-        var done = new bool[areas.Count];
-        // Mismas dos pasadas que Read cuando hay aprendido.
-        foreach (bool? pass in Passes)
-        {
-            for (int i = 0; i < areas.Count; i++)
-            {
-                if (done[i])
-                    continue;
-                string prefix = (pass == true ? "aprendido · " : "") + (zoned ? $"zona {i + 1} · " : "");
-                // Mismo tope por zona que en Read: una zona, un codigo.
-                int before = found.Count;
-                int stopAt = zoned ? Math.Min(found.Count + 1, maxCodes) : maxCodes;
-                bool format = pass == true && FormatLearned(i);
-                if (format && FormatBeforeFilters(i))
-                {
-                    foreach (var step in TraceFormat(image, i, areas[i], found, "aprendido · "))
-                        yield return step;
-                    done[i] = found.Count > before;
-                }
-                if (!done[i])
-                {
-                    foreach (var step in TraceIn(image, areas[i], found, stopAt, prefix, pass))
-                        yield return step;
-                    done[i] = zoned && found.Count > before;
-                }
-                if (format && !done[i] && !FormatBeforeFilters(i))
-                {
-                    foreach (var step in TraceFormat(image, i, areas[i], found, "aprendido · "))
-                        yield return step;
-                    done[i] = found.Count > before;
-                }
-                if (found.Count >= maxCodes)
-                    yield break;
-            }
-        }
-
-        // Misma lectura por formato que Read, un paso por zona vacia.
-        for (int i = 0; zoned && _formats.Count > 0 && i < areas.Count && found.Count < maxCodes; i++)
-        {
-            if (done[i] || FormatLearned(i))
-                continue;
-            foreach (var step in TraceFormat(image, i, areas[i], found, ""))
-                yield return step;
-        }
-
-        // Mismo RoiFallback que Read: si las zonas no dieron nada, el resto de la
-        // imagen. Sin esto el Inspector decia "no leido" donde Read si leia.
-        if (found.Count == 0 && _options.RoiFallback && (areas.Count > 1 || areas[0] != full))
-        {
-            foreach (var step in TraceIn(image, full, found, maxCodes, "fuera de las zonas · ", pass: null))
-                yield return step;
-        }
-    }
-
     /// <summary>La lectura por formato paso a paso: que se ve, que se ajusto, quien gano y por que.</summary>
-    private IEnumerable<TraceStep> TraceFormat(Mat image, int index, Rect area, Dictionary<string, CodeResult> found, string prefix)
+    private IEnumerable<TraceStep> FormatSteps(Mat image, int index, Rect area, Dictionary<string, CodeResult> found, string prefix, bool trace, ZoneProfile? profile = null)
     {
+        if (!trace)
+        {
+            FormatIn(image, index, area, found, null, profile);
+            yield break;
+        }
         var pictures = new List<(string Label, Mat Image)>();
         try
         {
-            var hit = FormatIn(image, index, area, found, pictures);
+            var hit = FormatIn(image, index, area, found, pictures, profile);
             string key = prefix + FormatKey(index);
             if (pictures.Count == 0)
             {
@@ -584,7 +606,10 @@ public sealed class DataMatrixReader : IDisposable
                 using var gray = new Mat();
                 if (zone.Channels() == 1) zone.CopyTo(gray);
                 else Cv2.CvtColor(zone, gray, ColorConversionCodes.BGR2GRAY);
-                yield return new TraceStep($"{key} · no se encontró ningún símbolo del formato", gray, 1.0, null);
+                string reason = _diagnostics.LastOrDefault(d => d.Zone == index + 1 &&
+                    d.Kind == DiagnosticKind.Rejected && d.Stage == FormatKey(index))?.Reason
+                    ?? "no se encontró ningún símbolo del formato";
+                yield return new TraceStep($"{key} · {reason}", gray, 1.0, null);
                 yield break;
             }
             for (int k = 0; k < pictures.Count - 1; k++)
@@ -599,157 +624,114 @@ public sealed class DataMatrixReader : IDisposable
         }
     }
 
-    private IEnumerable<TraceStep> TraceIn(Mat image, Rect rect, Dictionary<string, CodeResult> found, int stopAt, string prefix, bool? pass)
-    {
-        var full = new Rect(0, 0, image.Width, image.Height);
-        using var crop = rect == full ? image.Clone() : new Mat(image, rect);
-        using var gray = new Mat();
-        if (crop.Channels() == 1)
-            crop.CopyTo(gray);
-        else
-            Cv2.CvtColor(crop, gray, ColorConversionCodes.BGR2GRAY);
-
-        int before = found.Count;
-        foreach (var variant in Ordered(Restoration.Variants(gray, _options.Effort), pass, ""))
-        {
-            yield return Step(variant, prefix + variant.Label, rect, found, stopAt);
-            if (found.Count >= stopAt)
-                yield break;
-        }
-
-        // El rescate solo se traza si esta zona no dio nada, a diferencia de Read
-        // (que lo corre mientras falten codigos). Si no, serian cientos de pasos ilegibles.
-        int maxCodes = Math.Max(1, stopAt);
-        if (found.Count == before && _options.RescueSmallSymbols && RescueAllowed(pass))
-        {
-            // Mismos cortes que Read: si no, el Inspector enseñaria trabajo que el
-            // lector real nunca hace.
-            int index = 0;
-            foreach (var box in Locator.Candidates(gray))
-            {
-                index++;
-                var candidateRoi = new Rect(rect.X + box.X, rect.Y + box.Y, box.Width, box.Height);
-                if (AlreadyRead(found, candidateRoi))
-                    continue;
-                using var candidate = new Mat(gray, box);
-
-                int hadBefore = found.Count;
-                foreach (var variant in Ordered(Restoration.Variants(candidate, Effort.Thorough), pass, Located))
-                {
-                    yield return Step(variant, $"{prefix}cand {index} ({box.Width}x{box.Height}): {variant.Label}", candidateRoi, found, stopAt);
-                    if (found.Count > hadBefore)
-                        break;   // este candidato ya dio; pasar al siguiente
-                }
-                if (found.Count >= maxCodes)
-                    yield break;
-            }
-        }
-
-        // libdmtx, con la misma regla que Read: solo cuenta si no hay NINGUN codigo.
-        // Aqui corre al final y no en paralelo, pero decide lo mismo.
-        if (_options.UseLibDmtx && found.Count == 0 && Allowed(LibDmtx, pass))
-        {
-            foreach (var result in DecodeWithLibDmtx(gray, rect, DmtxBudgetMs, maxCodes).Take(maxCodes))
-                found[result.Text] = result;
-            string? text = found.Count > 0 ? found.Keys.First() : null;
-            yield return new TraceStep(prefix + LibDmtx, gray, 1.0, text);
-        }
-    }
-
-    private TraceStep Step(Variant variant, string label, Rect roi, Dictionary<string, CodeResult> found, int stopAt)
-    {
-        int before = found.Count;
-        Collect(variant, roi, found, Binarizer.LocalAverage, Math.Max(1, stopAt));
-        if (variant.TryGlobal)
-            Collect(variant, roi, found, Binarizer.GlobalHistogram, Math.Max(1, stopAt));
-        // Dictionary conserva el orden de insercion mientras no se borre nada.
-        string? text = found.Count > before ? found.Keys.Skip(before).First() : null;
-        return new TraceStep(label, variant.Image, variant.Scale, text);
-    }
-
-    private void Collect(Variant variant, Rect roi, Dictionary<string, CodeResult> found, Binarizer binarizer, int maxCodes, string stagePrefix = "")
+    private void Collect(Variant variant, Rect roi, Dictionary<string, CodeResult> found, Binarizer binarizer,
+        int maxCodes, int zone = 0, string stagePrefix = "", Point[]? gridCorners = null, string? gridFormat = null, bool probe = false)
     {
         if (found.Count >= maxCodes)
             return;
-
         Barcode[] barcodes;
         try
         {
             _reader.Binarizer = binarizer;
-            var image = variant.Image;
-            barcodes = Decode(image);
-            GC.KeepAlive(image);
+            barcodes = Decode(variant.Image);
+            GC.KeepAlive(variant.Image);
         }
         catch (Exception)
         {
-            // Un pase que truena no debe tirar el frame: quedan mas variantes.
+            // Las demás variantes todavía pueden decodificar el símbolo.
             return;
         }
 
-        foreach (var barcode in barcodes)
+        string stage = stagePrefix + variant.Label;
+        try
         {
-            using (barcode)
+            foreach (var barcode in barcodes)
             {
-                string raw = barcode.Text ?? "";
-                if (raw.Length == 0 || found.ContainsKey(raw))
-                    continue;
-                if (!Accept(raw, out string? patternName, out string text, out bool trimmed))
-                    continue;
-                if (found.ContainsKey(text))
-                    continue;
-                // Una sola pasada de ZXing puede traer varios simbolos: el tope se
-                // respeta aqui, no solo entre variantes. Si no, pedir 1 codigo
-                // devolvia 2 cuando ambos caian en la misma lectura.
                 if (found.Count >= maxCodes)
                     break;
-
-                found[text] = new CodeResult(
-                    text,
-                    barcode.Format.ToString().Replace(" ", ""),   // "Data Matrix" -> "DataMatrix"
-                    patternName,
-                    MapCorners(barcode.Position, variant.Scale, roi),
-                    stagePrefix + variant.Label,
-                    0,
-                    trimmed);
+                string format = barcode.Format.ToString().Replace(" ", "");
+                if (gridFormat != null && format != gridFormat)
+                    continue;
+                if (!barcode.IsValid || string.IsNullOrEmpty(barcode.Text))
+                {
+                    if (!probe)
+                        Note(DiagnosticKind.Detected, null, format, zone, "Símbolo localizado sin decodificación válida.", stage);
+                    continue;
+                }
+                var result = new CodeResult(barcode.Text, format, null,
+                    gridCorners ?? MapCorners(barcode.Position, variant, roi), stage, 0)
+                {
+                    Zone = zone,
+                    Scale = variant.Scale,
+                    Interpolation = variant.Interpolation,
+                };
+                Add(result, found, probe);
             }
+        }
+        finally
+        {
+            foreach (var barcode in barcodes)
+                barcode.Dispose();
         }
     }
 
-    private List<CodeResult> DecodeWithLibDmtx(Mat gray, Rect roi, int timeoutMs, int maxCount)
+    private readonly HashSet<(DiagnosticKind, string?, string, int, string)> _seen = new();
+
+    // Una sola entrada por evento aunque decenas de variantes lean y rechacen el mismo QR.
+    private void Note(DiagnosticKind kind, string? text, string format, int zone, string reason, string stage)
     {
-        var results = new List<CodeResult>();
+        if (_seen.Add((kind, text, format, zone, reason)))
+            _diagnostics.Add(new ReadDiagnostic(kind, text, format, zone, reason, stage));
+    }
+
+    private CodeResult? Add(CodeResult raw, Dictionary<string, CodeResult> found, bool probe = false)
+    {
+        if (found.ContainsKey(raw.Text))
+            return null;
+        if (!probe && !raw.IsInferred)
+        {
+            Note(DiagnosticKind.Detected, null, raw.Format, raw.Zone, "Símbolo localizado.", raw.Stage);
+            Note(DiagnosticKind.Decoded, raw.Text, raw.Format, raw.Zone, "Texto obtenido del símbolo.", raw.Stage);
+        }
+        bool valid = Accept(raw.Text, out string? name, out string text, out bool trimmed);
+        var result = raw with { Text = text, PatternName = name, Trimmed = trimmed };
+        string? problem = valid ? null : trimmed ? "Contenido recortado no permitido." : "El texto no coincide con los patrones activos.";
+        if (!probe && !string.IsNullOrEmpty(_options.ExpectedPart))
+            problem ??= BoardValidator.Problem(result, _options.ExpectedPart, found.Values);
+
+        if (problem != null)
+        {
+            if (!probe)
+                Note(DiagnosticKind.Rejected, raw.Text, raw.Format, raw.Zone, problem, raw.Stage);
+            return null;
+        }
+        if (!found.TryAdd(text, result))
+            return null;
+        if (!probe)
+        {
+            if (LastStage == NoHits)
+                LastStage = raw.Stage;
+            Note(raw.IsInferred ? DiagnosticKind.Inferred : DiagnosticKind.Accepted, text, raw.Format, raw.Zone,
+                raw.IsInferred ? $"Deducción por formato, margen {raw.Margin:0.00}×. {raw.Evidence?.Summary}" : name ?? "Sin filtro de contenido.", raw.Stage);
+        }
+        return result;
+    }
+
+    private static List<string> DecodeWithLibDmtx(Mat gray, int timeoutMs, int maxCount)
+    {
         try
         {
-            // libdmtx espera un Bitmap 24bpp.
             using var bgr = new Mat();
             Cv2.CvtColor(gray, bgr, ColorConversionCodes.GRAY2BGR);
             using var bitmap = OpenCvSharp.Extensions.BitmapConverter.ToBitmap(bgr);
-
-            // global:: porque nuestro namespace Ilsan.DataMatrix tapa el root DataMatrix.
-            var texts = new global::DataMatrix.NetCore.DmtxImageDecoder()
-                .DecodeImage(bitmap, maxCount, TimeSpan.FromMilliseconds(timeoutMs));
-
-            // ponytail: libdmtx no reporta esquinas; se marca el ROI completo.
-            var corners = new[]
-            {
-                new Point(roi.X, roi.Y),
-                new Point(roi.X + roi.Width, roi.Y),
-                new Point(roi.X + roi.Width, roi.Y + roi.Height),
-                new Point(roi.X, roi.Y + roi.Height),
-            };
-
-            foreach (var text in texts)
-            {
-                if (string.IsNullOrEmpty(text) || !Accept(text, out string? patternName, out string payload, out bool trimmed))
-                    continue;
-                results.Add(new CodeResult(payload, "DataMatrix", patternName, corners, "libdmtx", 0, trimmed));
-            }
+            return new global::DataMatrix.NetCore.DmtxImageDecoder()
+                .DecodeImage(bitmap, maxCount, TimeSpan.FromMilliseconds(timeoutMs))
+                .Where(text => !string.IsNullOrEmpty(text)).ToList();
         }
         catch (Exception)
         {
-            // Si libdmtx truena, ZXing ya dio lo suyo; no tirar el frame.
+            return new();
         }
-        return results;
     }
 
     /// <summary>
@@ -794,11 +776,11 @@ public sealed class DataMatrixReader : IDisposable
         return barcodes;
     }
 
-    private static Point[] MapCorners(Position position, double scale, Rect roi)
+    private static Point[] MapCorners(Position position, Variant variant, Rect roi)
     {
         var raw = new[] { position.TopLeft, position.TopRight, position.BottomRight, position.BottomLeft };
         return raw
-            .Select(p => new Point((int)(p.X / scale) + roi.X, (int)(p.Y / scale) + roi.Y))
+            .Select(p => variant.Map(new Point(p.X, p.Y), roi))
             .ToArray();
     }
 

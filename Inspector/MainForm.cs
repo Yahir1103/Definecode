@@ -17,7 +17,7 @@ namespace Ilsan.DataMatrix.Inspector;
 public class MainForm : Form
 {
     private const string NoModel = "(sin modelo)";
-    private const string StepsTitle = "  Escalera de restauración — cada variante que prueba el lector; en verde, la que leyó";
+    private const string StepsTitle = "  Escalera de restauración · verde para lectura directa, naranja para deducción";
 
     private AppSettings _settings = AppSettings.Load();
 
@@ -31,18 +31,15 @@ public class MainForm : Form
     private bool _switchingModel;
 
     // ---- fotos y resultados (siempre con la config actual: si cambia, se borran) ----
-    private sealed record Run(IReadOnlyList<CodeResult> Results, string Stage, long Ms, string Note, int Expected)
-    {
-        public string Verdict => ReadLog.Verdict(Results.Count, Expected);
-    }
     private readonly Dictionary<string, ListViewItem> _rows = new();
-    private readonly Dictionary<string, Run> _runs = new();
+    private readonly Dictionary<string, Inspection> _runs = new();
     private string? _currentPath;
     private Mat? _currentImage;
     private Bitmap? _shown;
     private Rect? _anchorBox;                                   // overlay ya calculado:
     private IReadOnlyList<Rect> _zoneBoxes = Array.Empty<Rect>();  // pintar no busca el ancla
     private int _ticket;                 // la ultima foto pedida; lo viejo se descarta
+    private int _modelRevision;          // una inspección en curso ya no sirve si cambian las reglas
 
     private CancellationTokenSource? _scan;
     private bool _stopping;
@@ -91,8 +88,11 @@ public class MainForm : Form
 
         var open = Command("Abrir carpeta…", PickFolder, idle, Keys.Control | Keys.O);
         var openFiles = Command("Abrir fotos…", PickFiles, idle);
-        var inspect = Command("▶ Inspeccionar", InspectCurrent, hasImage, Keys.F5,
+        var inspect = Command("▶ Inspeccionar", InspectCurrent, () => idle() && hasImage(), Keys.F5,
             "Lee la foto seleccionada (F5). También: Enter o doble clic en la lista.");
+        var modules = Command("Mapa de módulos", ShowModules, () => idle() && _currentPath is not null
+            && _runs.TryGetValue(_currentPath, out var inspected) && inspected.Results.Any(r => r.Evidence != null), Keys.F8,
+            "Explora los módulos de una deducción y compara los dos finalistas (F8).");
         var scanAll = Command("▶▶ Inspeccionar carpeta", StartScan, () => idle() && _files.Items.Count > 0, Keys.F6,
             "Lee todas las fotos de la lista (F6) y las anota en el registro.");
         var stop = Command("■ Detener", StopAll, () => (_scan is not null && !_stopping) || _live is not null,
@@ -114,7 +114,7 @@ public class MainForm : Form
             tip: "Lee unas fotos de la lista, aprende qué filtros leen en este modelo y los prueba primero. "
                 + "Mide antes y después, y tú decides si se usa.");
         learn.Menu.Text = "🧠 Aprender de las fotos…";
-        var forget = Command("Olvidar lo aprendido", ForgetLearned, () => idle() && _model.Learned.Count > 0);
+        var forget = Command("Olvidar lo aprendido", ForgetLearned, () => idle() && (_model.Learned.Count > 0 || _model.Profiles.Count > 0));
         var settings = Command("⚙ Configuración", OpenSettings, idle, Keys.Control | Keys.Oemcomma,
             "Esfuerzo, códigos a leer, solo zonas, registro… (Ctrl+,)");
         settings.Menu.ShortcutKeyDisplayString = "Ctrl+,";
@@ -127,8 +127,8 @@ public class MainForm : Form
         _useZonesMenu.CheckOnClick = true;
         _useZonesMenu.Checked = true;
         _useZonesMenu.CheckedChanged += (_, _) => SetZonesOn(_useZonesMenu.Checked);
-        _rules.Add((_useZones, () => _fiducial is not null));
-        _rules.Add((_useZonesMenu, () => _fiducial is not null));
+        _rules.Add((_useZones, () => idle() && _fiducial is not null));
+        _rules.Add((_useZonesMenu, () => idle() && _fiducial is not null));
 
         _showLadderMenu.CheckOnClick = true;
         _showLadderMenu.Checked = _settings.ShowLadder;
@@ -137,7 +137,7 @@ public class MainForm : Form
         // --- menu ---
         var menu = new MenuStrip();
         menu.Items.Add(MenuOf("Archivo", open.Menu, openFiles.Menu, new ToolStripSeparator(), Item("Salir", Close)));
-        menu.Items.Add(MenuOf("Inspección", inspect.Menu, scanAll.Menu, stop.Menu));
+        menu.Items.Add(MenuOf("Inspección", inspect.Menu, scanAll.Menu, stop.Menu, new ToolStripSeparator(), modules.Menu));
         menu.Items.Add(MenuOf("Modelo", save.Menu, saveAs.Menu, delete.Menu, new ToolStripSeparator(),
             anchor.Menu, zone.Menu, clear.Menu, _useZonesMenu, new ToolStripSeparator(),
             learn.Menu, forget.Menu, new ToolStripSeparator(),
@@ -167,7 +167,7 @@ public class MainForm : Form
             new ToolStripLabel("Modelo:"), _models, save.Button, new ToolStripSeparator(),
             inspect.Button, scanAll.Button, stop.Button, new ToolStripSeparator(),
             anchor.Button, zone.Button, clear.Button, _useZones, new ToolStripSeparator(),
-            learn.Button,
+            learn.Button,modules.Button,
             settings.Button,
         });
 
@@ -185,7 +185,7 @@ public class MainForm : Form
         _files.HideSelection = false;
         _files.Dock = DockStyle.Fill;
         _files.Columns.Add("Archivo", 220);
-        _files.Columns.Add("Resultado", 80);
+        _files.Columns.Add("Resultado", 106);
         _files.Columns.Add("Nota", 50);
         _files.Columns.Add("Códigos", 220);
         _files.Columns.Add("ms", 55, HorizontalAlignment.Right);
@@ -341,7 +341,8 @@ public class MainForm : Form
             + (_model.OnlyKnownFormats ? " · solo SERIAL/TRAZA" : "")
             + (_model.ActiveFormats().Length > 0 ? $" · por formato ({_model.ActiveFormats().Length})" : "")
             + $" · {zones}"
-            + (_model.Learned.Count > 0 ? $" · aprendido ({_model.Learned.Count})" : "");
+            + (_model.Learned.Count > 0 ? $" · aprendido ({_model.Learned.Count})" : "")
+            + (_model.Profiles.Count > 0 ? $" · perfiles ({_model.Profiles.Count})" : "");
     }
 
     private void ShowHelp() => MessageBox.Show(this,
@@ -356,16 +357,17 @@ public class MainForm : Form
         "  3. ▭ Añadir zona: arrastra sobre cada código.\n" +
         "  4. ⚙ Configuración: esfuerzo, códigos a leer, solo zonas.\n" +
         "  5. Guardar (Ctrl+S) y ponle nombre, p. ej. el número de parte.\n" +
-        "  6. 🧠 Aprender con la carpeta abierta: el modelo aprende qué filtros\n" +
-        "     leen sus fotos y los prueba primero. Te enseña antes/después.\n" +
+        "  6. 🧠 Aprender mide filtros y posiciones. Consulta los perfiles en Configuración.\n" +
         "  7. TRAZA muy borrosa: en ⚙ Configuración › Lectura por formato,\n" +
         "     actívala y escribe su formato, p. ej. I{fecha}-{####}-{####};MAIN;...\n" +
         "     Se deduce el texto que encaja con la foto; si ninguno destaca, no inventa.\n\n" +
         "Vista: rueda = zoom · arrastrar o botón derecho = mover · doble clic = reiniciar.\n" +
         "Esc = detener, o cancelar el marcado.\n\n" +
-        "Resultado: OK = todos los códigos esperados · PARCIAL = algunos · NG = ninguno.\n" +
-        "Nota de cada código (A mejor … F): la peor entre su contraste y lo que costó leerlo;\n" +
-        "F = la TRAZA ya no se lee y se dedujo por formato. Ver › Tasa de lectura la sigue por día.",
+        "OK exige los códigos esperados. PARCIAL indica que faltan códigos y NG que no se leyó ninguno.\n" +
+        "Por placa se comprueban SERIAL, TRAZA y parte. RECHAZADO indica datos incompatibles.\n" +
+        "Las deducciones se validan con los datos de la foto y del modelo. PENDIENTE indica que\n" +
+        "faltan datos para confirmarlas. El detalle distingue las deducciones de las lecturas directas.\n" +
+        "Las notas A … F combinan contraste y dificultad. F puede indicar bajo contraste o deducción.",
         "Cómo se usa", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
     private void OpenInExplorer(string folder)
@@ -397,7 +399,7 @@ public class MainForm : Form
         using var dialog = new Form
         {
             Text = "Configuración",
-            Size = new Size(620, 560),
+            Size = new Size(820, 600),
             MinimumSize = new Size(460, 400),
             StartPosition = FormStartPosition.CenterParent,
             MinimizeBox = false,
@@ -408,6 +410,7 @@ public class MainForm : Form
         tabs.TabPages.Add(SettingsPage($"Modelo: {_modelName ?? "sin modelo"}", model));
         var (orderPage, order) = LadderOrderPage(model.Learned, _modelName is null ? null : ModelStore.History(_settings.ModelsFolder, _modelName));
         tabs.TabPages.Add(orderPage);
+        tabs.TabPages.Add(ProfilesPage(model.Profiles));
         tabs.TabPages.Add(SettingsPage("General", app));
         var ok = new Button { Text = "Aceptar", DialogResult = DialogResult.OK, AutoSize = true };
         var cancel = new Button { Text = "Cancelar", DialogResult = DialogResult.Cancel, AutoSize = true };
@@ -415,7 +418,10 @@ public class MainForm : Form
         buttons.Controls.AddRange(new Control[] { cancel, ok });
         var hint = new Label
         {
-            Dock = DockStyle.Bottom, AutoSize = false, Height = 36, Padding = new Padding(8, 4, 8, 0),
+            Dock = DockStyle.Bottom,
+            AutoSize = false,
+            Height = 36,
+            Padding = new Padding(8, 4, 8, 0),
             Text = "Lo de \"Modelo\" y el orden de la escalera se guardan con el modelo (Ctrl+S). Lo de \"General\" vale para todos y se guarda solo.",
         };
         dialog.Controls.Add(tabs);
@@ -429,6 +435,13 @@ public class MainForm : Form
             if (dialog.DialogResult == DialogResult.OK && model.FormatError() is { } error)
             {
                 MessageBox.Show(dialog, "Este formato no vale:\n\n" + error, "Lectura por formato", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                e.Cancel = true;
+            }
+            if (dialog.DialogResult == DialogResult.OK && model.ValidateBoard && model.ExpectedPart.Length > 0
+                && !BoardValidator.IsPart(model.ExpectedPart))
+            {
+                MessageBox.Show(dialog, "Para la parte esperada usa de 2 a 4 letras seguidas de 6 a 10 cifras, por ejemplo EBR80757432.",
+                    "Validación de placa", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 e.Cancel = true;
             }
         };
@@ -462,8 +475,12 @@ public class MainForm : Form
         var page = new TabPage("Orden de la escalera");
         var list = new ListView
         {
-            Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true, FullRowSelect = true,
-            HideSelection = false, MultiSelect = false,
+            Dock = DockStyle.Fill,
+            View = View.Details,
+            CheckBoxes = true,
+            FullRowSelect = true,
+            HideSelection = false,
+            MultiSelect = false,
         };
         list.Columns.Add("Filtro", 330);
         list.Columns.Add("Lecturas", 80, HorizontalAlignment.Right);
@@ -473,7 +490,7 @@ public class MainForm : Form
         {
             int n = history?.GetValueOrDefault(key) ?? 0;
             return new ListViewItem(new[] { key, history is null ? "—" : n.ToString(), total == 0 ? "—" : $"{100.0 * n / total:0}" })
-                { Checked = on, Tag = n };
+            { Checked = on, Tag = n };
         }
         foreach (string key in learned)
             list.Items.Add(Row(key, true));
@@ -517,8 +534,11 @@ public class MainForm : Form
         buttons.Controls.AddRange(new Control[] { Push("▲ Subir", () => Move(-1)), Push("▼ Bajar", () => Move(1)), Push("Ordenar por lecturas", ByReads) });
         var help = new Label
         {
-            Dock = DockStyle.Top, AutoSize = false, Height = 92, Padding = new Padding(6, 6, 6, 0),
-            Text = "Lo marcado se prueba primero, de arriba abajo; si nada de eso lee, sigue el resto de la escalera en su orden de siempre. "
+            Dock = DockStyle.Top,
+            AutoSize = false,
+            Height = 92,
+            Padding = new Padding(6, 6, 6, 0),
+            Text = "Los filtros marcados se prueban en orden tras los perfiles de posición. Si fallan, se usan los demás filtros. "
                  + "Lecturas = cuántas veces leyó cada filtro con este modelo (inspecciones y Aprender).\n"
                  + "Los \"localizado · …\" se prueban después de los filtros de la zona, en cada símbolo pequeño que se encuentre. "
                  + "\"zona N · formato\" va antes o después de los filtros según dónde esté en la lista."
@@ -528,6 +548,50 @@ public class MainForm : Form
         page.Controls.Add(help);
         page.Controls.Add(buttons);
         return (page, () => list.Items.Cast<ListViewItem>().Where(i => i.Checked).Select(i => i.Text).ToList());
+    }
+
+    private static TabPage ProfilesPage(IReadOnlyList<ZoneProfile> profiles)
+    {
+        var page = new TabPage("Perfiles por zona");
+        var list = new ListView
+        {
+            Dock = DockStyle.Fill,
+            View = View.Details,
+            FullRowSelect = true,
+            ShowGroups = true,
+        };
+        list.Columns.Add("Filtro", 222);
+        list.Columns.Add("Escala", 70, HorizontalAlignment.Right);
+        list.Columns.Add("Interpolación", 108);
+        foreach (string header in new[] { "Giro", "Intentos", "Éxitos", "Tasa", "ms/uso" })
+            list.Columns.Add(header, 71, HorizontalAlignment.Right);
+
+        foreach (var profile in profiles)
+        {
+            var label = string.Join(" · ", new[] { Inspection.ZoneLabel(profile.Zone), profile.Pattern, profile.Symbology }
+                .Where(s => !string.IsNullOrEmpty(s)));
+            string origin = profile.RelativeToAnchor ? "ancla" : profile.Zone == 0 ? "imagen" : "zona";
+            var group = new ListViewGroup($"{label} · {profile.Samples} muestras · {profile.SizePx:0.#} px"
+                + $" · {profile.AngleDeg:0.#}° · {origin} ({profile.OffsetX:0.#}, {profile.OffsetY:0.#}) · dispersión {profile.PositionSpreadPx:0.#} px · índice de desenfoque {profile.BlurIndex:0.00}");
+            list.Groups.Add(group);
+            foreach (var item in profile.Combinations)
+                list.Items.Add(new ListViewItem(new[]
+                {
+                    item.Filter, $"{item.Scale:G}×", item.Interpolation, $"{item.RotationDeg:0.#}°",
+                    item.Attempts.ToString(), item.Successes.ToString(), $"{item.SuccessRate:P1}", $"{item.MeanMs:0.00}",
+                }, group));
+        }
+        page.Controls.Add(list);
+        page.Controls.Add(new Label
+        {
+            Dock = DockStyle.Top,
+            Height = 60,
+            Padding = new Padding(8, 6, 8, 0),
+            Text = profiles.Count == 0 ? "Este modelo aún no tiene perfiles. Abre las fotos y elige Modelo › Aprender."
+                : "Cada grupo resume tamaño, ángulo y posición en píxeles. En recortes de lecturas directas se mide el tiempo medio "
+                    + "por intento y el porcentaje con texto y simbología exactos. Se prueban hasta tres combinaciones de cada perfil antes de los filtros.",
+        });
+        return page;
     }
 
     /// <summary>Ver › Tasa de lectura: por dia y modelo, de todos los CSV del registro.</summary>
@@ -544,28 +608,33 @@ public class MainForm : Form
         var list = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true };
         list.Columns.Add("Día", 90);
         list.Columns.Add("Modelo", 170);
-        foreach (string column in new[] { "Fotos", "OK %", "OK", "PARCIAL", "NG" }.Concat(ReadLog.GradeLetters.Select(c => c.ToString())))
-            list.Columns.Add(column, column.Length > 1 ? 64 : 40, HorizontalAlignment.Right);
+        foreach (string column in new[] { "Fotos", "OK %", "OK", "PARCIAL", "NG", "PENDIENTE", "RECHAZADO" }.Concat(ReadLog.GradeLetters.Select(c => c.ToString())))
+            list.Columns.Add(column, column.Length > 7 ? 104 : column.Length > 1 ? 72 : 40, HorizontalAlignment.Right);
         foreach (var r in rates)
             list.Items.Add(new ListViewItem(new[]
             {
                 r.Day, r.Model.Length > 0 ? r.Model : "sin modelo", r.Photos.ToString(), $"{100.0 * r.Ok / r.Photos:0}",
-                r.Ok.ToString(), r.Partial.ToString(), r.Ng.ToString(),
+                r.Ok.ToString(), r.Partial.ToString(), r.Ng.ToString(), r.Pending.ToString(), r.Rejected.ToString(),
             }.Concat(r.Grades.Select(n => n.ToString())).ToArray()));
 
         using var dialog = new Form
         {
-            Text = "Tasa de lectura", Size = new Size(900, 480), StartPosition = FormStartPosition.CenterParent,
-            ShowInTaskbar = false, MinimizeBox = false,
+            Text = "Tasa de lectura",
+            Size = new Size(1080, 480),
+            StartPosition = FormStartPosition.CenterParent,
+            ShowInTaskbar = false,
+            MinimizeBox = false,
         };
         dialog.Controls.Add(list);
         dialog.Controls.Add(new Label
         {
-            Dock = DockStyle.Top, AutoSize = false, Height = 52, Padding = new Padding(8, 6, 8, 0),
+            Dock = DockStyle.Top,
+            AutoSize = false,
+            Height = 52,
+            Padding = new Padding(8, 6, 8, 0),
             Text = rates.Count == 0 ? $"Aún no hay lecturas en {_settings.LogFolder}."
-                : "Cada inspección del registro (foto o carpeta) cuenta una vez. A … F = cuántos códigos sacaron esa nota "
-                  + "(F = TRAZA deducida por formato). Si un modelo baja de OK % o sus notas se corren hacia C, D y F, "
-                  + "algo se está degradando: impresión, luz o cámara.",
+                : "Cada inspección cuenta una vez. El porcentaje OK incluye todas las fotos en el denominador. "
+                  + "Las columnas A … F cuentan códigos. F puede indicar contraste bajo o una deducción por formato.",
         });
         dialog.ShowDialog(this);
     }
@@ -650,7 +719,7 @@ public class MainForm : Form
         _modelName = name;
         _model = config;
         _pendingOrigin = null;
-        ReplaceZones(zones);
+        ReplaceZones(zones, keepProfiles: true);
         _dirty = false;
         _settings.LastModel = name;
         RefreshUi();
@@ -702,7 +771,10 @@ public class MainForm : Form
             MessageBox.Show(this, $"No se pudo guardar el modelo:\n{ex.Message}", "Modelo", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return false;
         }
+        bool renamed = _modelName != name;
         _modelName = name;
+        if (renamed)
+            InvalidateRuns(); // el nombre puede identificar otra parte
         _dirty = false;
         _settings.LastModel = name;
         ReloadModels(name);
@@ -766,11 +838,13 @@ public class MainForm : Form
     /// Cambia las zonas. Liberar la anterior es seguro: mientras se escanea una
     /// carpeta (el unico otro hilo que la usa) todo lo que llega aqui esta desactivado.
     /// </summary>
-    private void ReplaceZones(Fiducial? zones)
+    private void ReplaceZones(Fiducial? zones, bool keepProfiles = false)
     {
         if (!ReferenceEquals(zones, _fiducial))
             _fiducial?.Dispose();
         _fiducial = zones;
+        if (!keepProfiles)
+            _model.ResetGeometry();
         UpdateOverlay();
         InvalidateRuns();
     }
@@ -794,8 +868,9 @@ public class MainForm : Form
         _zoneBoxes = Array.Empty<Rect>();
         if (_fiducial is not null && _zonesOn && _currentImage is not null)
         {
-            _anchorBox = _fiducial.LocateAnchor(_currentImage);
-            _zoneBoxes = _fiducial.Locate(_currentImage, out _);
+            _zoneBoxes = _fiducial.Locate(_currentImage, out _, out Point? anchor);
+            if (anchor is { } at)
+                _anchorBox = new Rect(at, _fiducial.Template.Size());
         }
         _preview.Invalidate();
     }
@@ -967,58 +1042,27 @@ public class MainForm : Form
 
     // ================= inspeccion =================
 
-    private static ReaderOptions ReaderFor(ModelConfig model, IReadOnlyList<Rect>? rois, IReadOnlyList<string>? learned = null) => new()
-    {
-        Learned = learned ?? model.Learned.ToArray(),
-        Effort = model.Effort,
-        MaxCodes = model.MaxCodes,
-        RequirePatternMatch = model.OnlyKnownFormats,
-        Rois = rois ?? Array.Empty<Rect>(),
-        RoiFallback = !model.OnlyZones,
-        // Un formato mal escrito a mano en modelo.json haria fallar al lector: se ignora la lectura por formato.
-        Formats = model.FormatError() is null ? model.ActiveFormats() : Array.Empty<string>(),
-    };
-
-    /// <summary>Zonas para esta foto segun el modelo activo. Solo en el hilo de UI.</summary>
-    private IReadOnlyList<Rect>? ZoneRois(Mat image, out string note)
-    {
-        note = "";
-        if (_fiducial is null || !_zonesOn)
-            return null;
-        return Zones(_fiducial, _model, image, out note);
-    }
-
-    /// <summary>Busca el ancla y devuelve las zonas. Sin ancla y con "solo zonas", una zona vacia: no se lee nada.</summary>
-    private static IReadOnlyList<Rect>? Zones(Fiducial fiducial, ModelConfig model, Mat image, out string note)
-    {
-        var areas = fiducial.Locate(image, out double score);
-        if (areas.Count > 0)
-        {
-            note = $"ancla {score:0.00} — {areas.Count} zona(s)";
-            return areas;
-        }
-        note = $"ANCLA NO ENCONTRADA (correlación {score:0.00} < {fiducial.MinScore:0.00}) — "
-            + (model.OnlyZones ? "con \"solo zonas\" no se lee nada" : "se busca en toda la foto");
-        return model.OnlyZones ? new[] { new Rect(0, 0, 1, 1) } : null;
-    }
+    internal static ReaderOptions ReaderFor(ModelConfig model, string? modelName, string path, Mat image,
+        Fiducial? fiducial, out string note, IReadOnlyList<string>? learned = null) =>
+        model.OptionsFor(modelName, path, image, fiducial, out note, learned);
 
     /// <summary>
     /// Lee una foto y la anota: registro, historial del modelo y copia si no salio OK.
     /// Corre fuera del hilo de UI; <paramref name="settings"/> no se toca, solo se reemplaza.
     /// </summary>
-    private static (Run Run, string? LogError) Execute(Mat image, ReaderOptions options, string note,
+    private static (Inspection Run, string? LogError) Execute(Mat image, ReaderOptions options, string note,
         string? model, string path, string mode, AppSettings settings)
     {
         using var reader = new DataMatrixReader(options);
-        var watch = Stopwatch.StartNew();
-        var results = reader.Read(image);
-        var run = new Run(results, reader.LastStage, watch.ElapsedMilliseconds, note, options.MaxCodes);
+        var report = reader.Inspect(image);
+        var run = new Inspection(report.Results, report.Stage, (long)report.ElapsedMs, note,
+            options.MaxCodes, options.ExpectedPart, report.Decision, report.Diagnostics);
         try
         {
-            if (model is not null)
-                ModelStore.AddHistory(settings.ModelsFolder, model, results.Select(r => Learning.KeyOf(r.Stage)));
+            if (model is not null && run.Verdict is "OK" or "PARCIAL")
+                ModelStore.AddHistory(settings.ModelsFolder, model, run.Results.Select(r => Learning.KeyOf(r.Stage)));
             if (settings.LogEnabled)
-                ReadLog.Append(settings.LogFolder, model, path, results, options.MaxCodes, reader.LastStage, run.Ms, mode);
+                ReadLog.Append(settings.LogFolder, model, path, run, mode);
             if (settings.SaveFailed && run.Verdict != "OK")
                 ReadLog.KeepFailed(settings.FailedFolder, path, run.Verdict);
             return (run, null);
@@ -1031,19 +1075,30 @@ public class MainForm : Form
 
     private string? LogTarget() => _settings.LogEnabled ? _settings.LogFolder : null;
 
+    private void ShowModules()
+    {
+        if (_currentPath == null || _currentImage == null || !_runs.TryGetValue(_currentPath, out var run)) return;
+        var hits = run.Results.Where(r => r.Evidence != null).ToArray();
+        if (hits.Length == 0) return;
+        using var dialog = new ModuleExplorer(hits, _currentImage);
+        dialog.ShowDialog(this);
+    }
+
     private async void InspectCurrent()
     {
+        if (_scan is not null)
+            return;
         if (_currentImage is null || _currentPath is null)
         {
             _status.Text = "Selecciona primero una foto.";
             return;
         }
         int ticket = ++_ticket;
+        int revision = _modelRevision;
         StopLadder();
         CancelMarking(null);
         string path = _currentPath;
         var image = _currentImage.Clone();   // la seleccion puede cambiar mientras se lee
-        var options = ReaderFor(_model, ZoneRois(image, out string note));
         string? model = _modelName;
         var settings = _settings;
         string? log = LogTarget();
@@ -1051,8 +1106,9 @@ public class MainForm : Form
         _status.Text = $"Inspeccionando {Path.GetFileName(path)}…";
         try
         {
+            var options = ReaderFor(_model, model, path, image, _zonesOn ? _fiducial : null, out string note);
             var (run, logError) = await Task.Run(() => Execute(image, options, note, model, path, "foto", settings));
-            if (ticket != _ticket)
+            if (ticket != _ticket || revision != _modelRevision)
                 return;
             Record(path, run);
             ShowRun(run);
@@ -1066,7 +1122,7 @@ public class MainForm : Form
         }
         catch (Exception ex)
         {
-            if (ticket == _ticket)
+            if (ticket == _ticket && revision == _modelRevision)
             {
                 SetVerdict(null);
                 _status.Text = $"Error al inspeccionar: {ex.Message}";
@@ -1079,14 +1135,14 @@ public class MainForm : Form
         }
     }
 
-    private void Record(string path, Run run)
+    private void Record(string path, Inspection run)
     {
         _runs[path] = run;
         if (_rows.TryGetValue(path, out var row))
             PaintRow(row, run);
     }
 
-    private static void PaintRow(ListViewItem row, Run? run)
+    private static void PaintRow(ListViewItem row, Inspection? run)
     {
         row.SubItems[1].Text = run?.Verdict ?? "";
         row.SubItems[2].Text = run is null ? "" : string.Join(" ", run.Results.Select(r => r.Grade));
@@ -1098,6 +1154,8 @@ public class MainForm : Form
         {
             "OK" => Color.FromArgb(225, 245, 225),
             "PARCIAL" => Color.FromArgb(255, 243, 205),
+            "PENDIENTE" => Color.FromArgb(224, 236, 255),
+            "RECHAZADO" => Color.FromArgb(255, 218, 218),
             "NG" => Color.FromArgb(250, 225, 225),
             _ => SystemColors.Window,
         };
@@ -1106,6 +1164,8 @@ public class MainForm : Form
     /// <summary>Lo leido con la config o las zonas anteriores ya no vale: se borra.</summary>
     private void InvalidateRuns()
     {
+        _modelRevision++;
+        StopLadder();
         if (_runs.Count > 0)
         {
             _runs.Clear();
@@ -1120,12 +1180,12 @@ public class MainForm : Form
     }
 
     /// <summary>Foto (anotada si hay resultado), veredicto y detalle.</summary>
-    private void ShowRun(Run? run)
+    private void ShowRun(Inspection? run)
     {
         _shown?.Dispose();
         _shown = _currentImage is null ? null
             : run is null ? BitmapConverter.ToBitmap(_currentImage)
-            : Annotate(_currentImage, run.Results);
+            : Annotate(_currentImage, run);
         ClampPan();
         _preview.Invalidate();
         SetVerdict(run);
@@ -1139,8 +1199,10 @@ public class MainForm : Form
         {
             $"{Path.GetFileName(_currentPath)}   {_currentImage.Width}×{_currentImage.Height}",
             $"Modelo: {_modelName ?? "sin modelo"} ({_model.Effort}, {_model.MaxCodes} código(s)"
-                + (_model.Learned.Count > 0 ? ", aprendido)" : ")"),
+                + (_model.Learned.Count > 0 || _model.Profiles.Count > 0 ? ", aprendido)" : ")"),
         };
+        if (_model.BoardPart(_modelName, _currentPath) is { } part)
+            lines.Add($"Se esperan SERIAL y TRAZA de {part}.");
         if (run is null)
         {
             lines.Add("");
@@ -1150,28 +1212,42 @@ public class MainForm : Form
         {
             if (run.Note.Length > 0)
                 lines.Add("Zonas: " + run.Note);
+            if (!string.IsNullOrWhiteSpace(run.Decision.Reason))
+                lines.Add(run.Decision.Reason);
             lines.Add("");
             foreach (var r in run.Results)
             {
                 lines.Add($"[{r.PatternName ?? "sin formato"}]  {r.Text}");
-                lines.Add($"      {r.Format} · vía {r.Stage}{(r.Trimmed ? " · RECORTADO" : "")}");
+                lines.Add($"      {Inspection.Source(r)} · {Inspection.ZoneLabel(r.Zone)} · {r.Format}"
+                    + (r.Margin is { } margin ? $" · margen {margin:0.00}×" : ""));
+                lines.Add($"      {r.Stage}{(r.Trimmed ? " · RECORTADO" : "")}"
+                    + (r.Interpolation != "None" ? $" · {r.Interpolation}" : ""));
+                if (r.Evidence is { } map) lines.Add($"      F8 · {map.Summary}");
                 lines.Add($"      nota {r.Grade}" + (double.IsNaN(r.Contrast) ? "" : $" · contraste {r.Contrast:P0}"));
             }
-            lines.Add("");
-            lines.Add($"Variante ganadora: {run.Stage} · {run.Ms} ms");
+            lines.Add($"Lectura en {run.Ms} ms · {run.Stage}");
+            if (run.Diagnostics.Count > 0)
+            {
+                lines.Add("");
+                lines.Add("Diagnóstico del lector");
+                lines.AddRange(run.Diagnostics.Select(Inspection.Describe));
+            }
         }
         _detail.Text = string.Join(Environment.NewLine, lines);
     }
 
-    private void SetVerdict(Run? run, bool busy = false)
+    private void SetVerdict(Inspection? run, bool busy = false)
     {
         (string text, Color back, Color fore) = busy ? ("Inspeccionando…", Color.FromArgb(60, 110, 170), Color.White)
             : _currentImage is null ? ("Sin foto", Color.FromArgb(225, 225, 225), Color.DimGray)
             : run is null ? ("Sin inspeccionar · F5", Color.FromArgb(225, 225, 225), Color.DimGray)
             : run.Verdict switch
             {
+                "OK" when run.Results.Any(r => r.IsInferred) => ("OK · con deducción", Color.FromArgb(35, 123, 77), Color.White),
                 "OK" => ($"OK · {run.Results.Count}/{run.Expected} códigos", Color.FromArgb(46, 160, 67), Color.White),
                 "PARCIAL" => ($"PARCIAL · {run.Results.Count}/{run.Expected} códigos", Color.FromArgb(240, 170, 0), Color.Black),
+                "PENDIENTE" => ("PENDIENTE · revisar", Color.FromArgb(51, 95, 155), Color.White),
+                "RECHAZADO" => ("RECHAZADO", Color.FromArgb(162, 31, 47), Color.White),
                 _ => ("NG · ningún código", Color.FromArgb(200, 50, 50), Color.White),
             };
         _verdict.Text = text;
@@ -1180,16 +1256,19 @@ public class MainForm : Form
     }
 
     /// <summary>Dibuja el recuadro de cada codigo leido sobre la foto original.</summary>
-    private static Bitmap Annotate(Mat image, IReadOnlyList<CodeResult> results)
+    private static Bitmap Annotate(Mat image, Inspection run)
     {
         using var canvas = image.Clone();
-        foreach (var r in results)
+        foreach (var r in run.Results)
         {
+            if (r.Corners.Length == 0)
+                continue;
+            var color = run.Verdict == "RECHAZADO" ? Scalar.Red : r.IsInferred ? Scalar.Orange : Scalar.LimeGreen;
             for (int i = 0; i < r.Corners.Length; i++)
-                Cv2.Line(canvas, r.Corners[i], r.Corners[(i + 1) % r.Corners.Length], Scalar.LimeGreen, 3);
+                Cv2.Line(canvas, r.Corners[i], r.Corners[(i + 1) % r.Corners.Length], color, 3);
 
             var top = new Point(r.Corners.Min(p => p.X), r.Corners.Min(p => p.Y) - 10);
-            Cv2.PutText(canvas, $"[{r.Grade}] {r.Text}", top, HersheyFonts.HersheySimplex, 0.8, Scalar.LimeGreen, 2);
+            Cv2.PutText(canvas, $"[{r.Grade}] {(r.IsInferred ? "DEDUCIDO " : "")}{r.Text}", top, HersheyFonts.HersheySimplex, 0.8, color, 2);
         }
         return BitmapConverter.ToBitmap(canvas);
     }
@@ -1217,7 +1296,8 @@ public class MainForm : Form
         _progress.Visible = true;
         RefreshUi();
 
-        int ok = 0, partial = 0, ng = 0, done = 0;
+        int ok = 0, partial = 0, ng = 0, pending = 0, rejected = 0, done = 0;
+        string Totals() => $"OK {ok} · PARCIAL {partial} · NG {ng} · PENDIENTE {pending} · RECHAZADO {rejected}";
         string? logError = null;
         var watch = Stopwatch.StartNew();
         try
@@ -1228,33 +1308,35 @@ public class MainForm : Form
                 {
                     if (token.IsCancellationRequested)
                         break;
-                    Run run;
+                    Inspection run;
                     try
                     {
                         using var image = Cv2.ImDecode(File.ReadAllBytes(path), ImreadModes.Color);
                         if (image.Empty())
                             throw new InvalidDataException("no es una imagen válida");
-                        string note = "";
                         // Sin lock: Locate solo lee la plantilla, y mientras dura el
                         // escaneo no se puede cambiar ni liberar el modelo.
-                        var rois = zones is null ? null : Zones(zones, model, image, out note);
-                        var (result, error) = Execute(image, ReaderFor(model, rois), note, modelName, path, "carpeta", settings);
+                        var options = ReaderFor(model, modelName, path, image, zones, out string note);
+                        var (result, error) = Execute(image, options, note, modelName, path, "carpeta", settings);
                         run = result;
                         logError ??= error;
                     }
                     catch (Exception ex)
                     {
-                        run = new Run(Array.Empty<CodeResult>(), "ERROR: " + ex.Message, 0, "", model.MaxCodes);
+                        run = new Inspection([], "ERROR: " + ex.Message, 0, "", model.MaxCodes, model.BoardPart(modelName, path),
+                            new BoardVerdict("NG", ex.Message), []);
                     }
 
                     switch (run.Verdict)
                     {
                         case "OK": ok++; break;
                         case "PARCIAL": partial++; break;
+                        case "PENDIENTE": pending++; break;
+                        case "RECHAZADO": rejected++; break;
                         default: ng++; break;
                     }
                     int count = ++done;
-                    string summary = $"{count}/{paths.Count} — OK {ok} · PARCIAL {partial} · NG {ng} — {watch.Elapsed:mm\\:ss}";
+                    string summary = $"{count}/{paths.Count} — {Totals()} — {watch.Elapsed:mm\\:ss}";
                     try
                     {
                         BeginInvoke(() =>
@@ -1286,7 +1368,7 @@ public class MainForm : Form
             {
                 _progress.Visible = false;
                 _status.Text = $"{(token.IsCancellationRequested ? "Detenido" : "Terminado")}: {done} foto(s) — "
-                    + $"OK {ok} · PARCIAL {partial} · NG {ng} en {watch.Elapsed:mm\\:ss}"
+                    + $"{Totals()} en {watch.Elapsed:mm\\:ss}"
                     + (logError is not null ? " — " + logError : log is not null ? $" — registro: {ReadLog.FileFor(log)}" : "");
                 RefreshUi();
             }
@@ -1314,6 +1396,7 @@ public class MainForm : Form
         int count = Math.Min(LearnSamples, all.Count);
         var paths = Enumerable.Range(0, count).Select(k => all[k * all.Count / count]).ToList();
         var model = AppSettings.Clone(_model);
+        string? modelName = _modelName;
         var zones = _zonesOn ? _fiducial : null;
 
         _scan = new CancellationTokenSource();
@@ -1336,7 +1419,7 @@ public class MainForm : Form
         try
         {
             report = await Task.Run(() => Learning.Calibrate(paths,
-                (image, learned) => ReaderFor(model, zones is null ? null : Zones(zones, model, image, out _), learned),
+                (path, image, learned) => ReaderFor(model, modelName, path, image, zones, out _, learned),
                 progress, token), token);
         }
         catch (OperationCanceledException) { }
@@ -1378,13 +1461,15 @@ public class MainForm : Form
         }
 
         // ponytail: 10 % de margen para no llamar mejora al ruido de medir.
-        bool better = r.Lost == 0 && r.MsAfter < r.MsBefore * 0.9;
+        bool changed = r.Lost > 0 || r.Changed > 0;
+        bool better = !changed && r.MsAfter < r.MsBefore * 0.9;
         var text = new StringBuilder();
         text.AppendLine($"Muestras: {r.Photos} foto(s) de la lista.");
         text.AppendLine($"Tiempo medio por foto: {r.MsBefore:0} ms → {r.MsAfter:0} ms"
             + (r.MsAfter > 0 ? $" ({r.MsBefore / r.MsAfter:0.0}×)" : ""));
-        text.AppendLine($"Códigos leídos: {r.CodesBefore} → {r.CodesAfter}"
-            + (r.Lost > 0 ? $" — OJO: {r.Lost} foto(s) leyeron menos" : " — ninguno perdido"));
+        text.AppendLine($"Códigos leídos: {r.CodesBefore} → {r.CodesAfter}");
+        text.AppendLine($"Fotos con menos códigos: {r.Lost}. Fotos con lecturas sustituidas: {r.Changed}.");
+        text.AppendLine($"Perfiles de posición y filtros: {r.Profiles.Count}. Combinaciones medidas: {r.Profiles.Sum(p => p.Combinations.Count)}.");
         text.AppendLine("Cada foto se comprobó con lo aprendido de las demás, como si fuera nueva.");
         text.AppendLine();
         text.AppendLine("Filtros que leyeron:");
@@ -1400,10 +1485,11 @@ public class MainForm : Form
                 + "sale recorre la escalera entera en cada foto, se aprenda lo que se aprenda.");
         }
         text.AppendLine();
-        text.Append(better ? "¿Usar lo aprendido en este modelo?" : "Con estas fotos no sale más rápido. ¿Usarlo de todos modos?");
+        text.Append(changed ? "Hubo pérdidas o cambios de contenido, origen o zona. Se recomienda conservar la configuración anterior. ¿Aplicar lo aprendido de todos modos?"
+            : better ? "¿Usar lo aprendido en este modelo?" : "El tiempo medio no mejoró un 10 %. ¿Usar lo aprendido de todos modos?");
 
         var answer = MessageBox.Show(this, text.ToString(), "Aprender", MessageBoxButtons.YesNo,
-            better ? MessageBoxIcon.Question : MessageBoxIcon.Information,
+            changed ? MessageBoxIcon.Warning : better ? MessageBoxIcon.Question : MessageBoxIcon.Information,
             better ? MessageBoxDefaultButton.Button1 : MessageBoxDefaultButton.Button2);
         if (answer != DialogResult.Yes)
         {
@@ -1411,15 +1497,17 @@ public class MainForm : Form
             return;
         }
         _model.Learned = r.Learned.ToList();
+        _model.Profiles = r.Profiles.ToList();
         _dirty = true;
         InvalidateRuns();
         RefreshUi();
-        _status.Text = $"Aprendido: {r.Learned.Count} filtro(s) se prueban primero. Guarda el modelo (Ctrl+S) para conservarlo.";
+        _status.Text = $"Se aprendieron {r.Learned.Count} filtro(s) y {r.Profiles.Count} perfil(es). Guarda el modelo (Ctrl+S) para conservarlos.";
     }
 
     private void ForgetLearned()
     {
         _model.Learned = new();
+        _model.Profiles = new();
         _dirty = true;
         InvalidateRuns();
         RefreshUi();
@@ -1537,7 +1625,7 @@ public class MainForm : Form
                             return;
                         StopLadder();
                         string hidden = visible < total ? $" ({total - visible} sin lectura no se muestran)" : "";
-                        _stepsHeader.Text = $"  Escalera: {total} paso(s){hidden} — en verde, la variante que leyó";
+                        _stepsHeader.Text = $"  Escalera: {total} paso(s){hidden} · verde para lectura directa, naranja para deducción";
                     });
                 }
                 catch (InvalidOperationException) { /* ventana cerrandose */ }
@@ -1579,6 +1667,9 @@ public class MainForm : Form
         }
 
         bool hit = text is not null;
+        bool inferred = hit && label.Contains(" · formato");
+        string origin = inferred ? "DEDUCIDO" : "LEÍDO";
+        Color highlight = inferred ? Color.Orange : Color.LimeGreen;
         var box = new PictureBox
         {
             Width = 150,
@@ -1589,18 +1680,18 @@ public class MainForm : Form
         };
         var caption = new Label
         {
-            Text = (hit ? "LEÍDO  " : $"{index}. ") + label,
+            Text = (hit ? origin + "  " : $"{index}. ") + label,
             Dock = DockStyle.Bottom,
             Height = 30,
             ForeColor = hit ? Color.Black : Color.Gainsboro,
-            BackColor = hit ? Color.LimeGreen : Color.FromArgb(40, 40, 40),
+            BackColor = hit ? highlight : Color.FromArgb(40, 40, 40),
             TextAlign = ContentAlignment.MiddleLeft,
         };
         var tile = new Panel
         {
             Width = 156,
             Height = 186,
-            BackColor = hit ? Color.LimeGreen : Color.FromArgb(60, 60, 60),
+            BackColor = hit ? highlight : Color.FromArgb(60, 60, 60),
             Padding = new Padding(3),
         };
         tile.Controls.Add(box);
@@ -1618,7 +1709,7 @@ public class MainForm : Form
 
         _steps.Controls.Add(tile);
         _steps.ScrollControlIntoView(tile);   // seguir el avance sin tocar la barra
-        _stepsHeader.Text = hit ? $"  Paso {index}: {label} — LEÍDO {text}" : $"  Paso {index}: {label}";
+        _stepsHeader.Text = hit ? $"  Paso {index}: {label} — {origin} {text}" : $"  Paso {index}: {label}";
     }
 
     /// <summary>Un paso de la lectura por formato, en grande y con su explicacion entera.</summary>
@@ -1637,8 +1728,12 @@ public class MainForm : Form
         view.Controls.Add(new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, Image = image });
         view.Controls.Add(new Label
         {
-            Dock = DockStyle.Bottom, Height = 64, Padding = new Padding(10, 6, 10, 6),
-            Text = label, ForeColor = Color.White, BackColor = Color.FromArgb(40, 40, 40),
+            Dock = DockStyle.Bottom,
+            Height = 64,
+            Padding = new Padding(10, 6, 10, 6),
+            Text = label,
+            ForeColor = Color.White,
+            BackColor = Color.FromArgb(40, 40, 40),
         });
         view.KeyPreview = true;
         view.KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) view.Close(); };
@@ -1913,9 +2008,12 @@ public class MainForm : Form
             int n = 0;
             foreach (var area in _zoneBoxes)
             {
+                n++;
+                if (area.Width <= 0 || area.Height <= 0)
+                    continue;
                 var box = ToControlRect(area);
                 g.DrawRectangle(areaPen, box);
-                g.DrawString($"zona {++n}", Font, Brushes.Gold, box.X + 3, box.Y + 3);
+                g.DrawString($"zona {n}", Font, Brushes.Gold, box.X + 3, box.Y + 3);
             }
         }
 

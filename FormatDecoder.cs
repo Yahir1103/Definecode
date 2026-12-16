@@ -206,17 +206,23 @@ public sealed class DataFormat
 /// (<see cref="MinMargin"/>). Medido en 15 JPG reales: el bueno gana por 1.8-3.0x;
 /// con un formato equivocado nada pasa de ~1.05x.
 /// </summary>
-public static class FormatDecoder
+public static partial class FormatDecoder
 {
     /// <param name="Margin">Cuanto peor encaja el segundo candidato que el primero.</param>
     public sealed record Guess(string Text, Point[] Corners, double Margin)
     {
         /// <summary>Dibuja como se llego al resultado. Solo dentro de <see cref="Decode"/>: usa su recorte.</summary>
+        public ModuleEvidence? Evidence { get; init; }
         internal Action<List<(string Label, Mat Image)>>? Explain { get; init; }
     }
 
     /// <summary>El ganador, el segundo (para el margen y para enseñarlo) y cuantos textos completos se puntuaron.</summary>
-    internal sealed record Found(int[] Best, int[] Second, double Margin, long Combos);
+    internal sealed record Found(int[] Best, int[] Second, double Margin, long Combos)
+    {
+        public string Engine { get; init; } = "CPU";
+        public long Evaluated { get; init; } = Combos;
+        public bool Expanded { get; init; }
+    }
 
     public const double MinMargin = 1.5;
 
@@ -233,30 +239,60 @@ public static class FormatDecoder
     /// <summary>Busca en <paramref name="zone"/> (con un margen) un simbolo de alguno de los formatos.</summary>
     /// <param name="pictures">Si no es null, se llena con imagenes de como se llego al resultado (tambien si no se acepta).</param>
     public static Guess? Decode(Mat image, Rect zone, IReadOnlyList<DataFormat> formats, List<(string Label, Mat Image)>? pictures = null)
+        => Decode(image, zone, formats, pictures, out _);
+
+    public static Guess? DecodeWithOptions(Mat image, Rect zone, IReadOnlyList<DataFormat> formats,
+        FormatOptions options, out string? conflict) => Decode(image, zone, formats, null, out conflict, options);
+
+    internal static Guess? Decode(Mat image, Rect zone, IReadOnlyList<DataFormat> formats,
+        List<(string Label, Mat Image)>? pictures, out string? conflict, FormatOptions? settings = null)
     {
+        var options = settings ?? new();
+        conflict = null;
         int pad = Math.Max(8, Math.Max(zone.Width, zone.Height) / 4);
         var area = new Rect(zone.X - pad, zone.Y - pad, zone.Width + 2 * pad, zone.Height + 2 * pad)
             .Intersect(new Rect(0, 0, image.Width, image.Height));
         if (area.Width < 12 || area.Height < 12)
             return null;
 
-        using var gray = new Mat();
-        using (var crop = new Mat(image, area))
-        using (var gray8 = new Mat())
-        {
-            if (crop.Channels() == 1) crop.CopyTo(gray8);
-            else Cv2.CvtColor(crop, gray8, ColorConversionCodes.BGR2GRAY);
-            gray8.ConvertTo(gray, MatType.CV_32F);
-        }
+        using var crop = new Mat(image, area);
         double scale = Math.Min(1.0, (double)MaxSide / Math.Max(area.Width, area.Height));
-        if (scale < 1)
-            Cv2.Resize(gray, gray, new Size(0, 0), scale, scale, InterpolationFlags.Area);
+        if (options.Adaptive && (options.Profile?.SizePx >= 52 || Math.Max(area.Width, area.Height) >= 420))
+            scale = Math.Min(scale, 0.5);
+        using var resized = new Mat();
+        if (scale < 1) Cv2.Resize(crop, resized, new Size(0, 0), scale, scale, InterpolationFlags.Area);
+        var pixels = scale < 1 ? resized : crop;
+        using var gray8 = new Mat();
+        if (pixels.Channels() == 1) pixels.CopyTo(gray8);
+        else Cv2.CvtColor(pixels, gray8, ColorConversionCodes.BGR2GRAY);
+        using var gray = new Mat();
+        gray8.ConvertTo(gray, MatType.CV_32F);
+        double blur = options.EstimateBlur ? EdgeBlur(gray) : 0;
 
         Guess? best = null;
+        string? winner = null;
         foreach (var format in formats)
         {
-            var guess = DecodeOne(gray, format);
-            if (guess is not null && (best is null || guess.Margin > best.Margin))
+            var guess = DecodeOne(gray, format, options, scale, blur);
+            if (guess is null || !double.IsFinite(guess.Margin))
+                continue;
+            // El margen solo es comparable dentro de una misma búsqueda. Si dos
+            // formatos plausibles explican la zona con textos distintos, abstenerse.
+            if (guess.Margin >= MinMargin)
+            {
+                if (guess.Evidence?.Validation == ScaleCheck.Conflict)
+                {
+                    conflict = "Dos escalas proponen textos distintos para la misma zona.";
+                    return null;
+                }
+                if (winner != null && winner != guess.Text)
+                {
+                    conflict = "Dos formatos proponen textos distintos para la misma zona.";
+                    return null;
+                }
+                winner = guess.Text;
+            }
+            if (best is null || guess.Margin > best.Margin)
                 best = guess;
         }
         if (pictures is not null)
@@ -266,6 +302,7 @@ public static class FormatDecoder
         return best with
         {
             Corners = best.Corners.Select(p => new Point(area.X + p.X / scale, area.Y + p.Y / scale)).ToArray(),
+            Explain = null,
         };
     }
 
@@ -273,22 +310,36 @@ public static class FormatDecoder
     /// La plantilla a veces encaja mejor en otra cosa de la zona (texto, una pista) que
     /// en el simbolo: se prueban los 3 mejores sitios y decide la decodificacion.
     /// </summary>
-    private static Guess? DecodeOne(Mat gray, DataFormat format)
+    private static Guess? DecodeOne(Mat gray, DataFormat format, FormatOptions options, double scale, double blur)
     {
         Guess? best = null;
-        var places = Locate(gray, format);
+        double expected = options.Profile is { SizePx: > 0 } profile ? scale * profile.SizePx / format.Size : 0;
+        double tolerance = options.Profile is { SizeSpreadPx: > 0, SizePx: > 0 } prior
+            ? Math.Clamp(3 * prior.SizeSpreadPx / prior.SizePx, 0.22, 0.5) : 0.22;
+        var places = Locate(gray, format, expected, options.Profile?.AngleDeg, tolerance);
         for (int i = 0; i < places.Count; i++)
         {
-            var guess = DecodeAt(gray, format, places[i], i == 0 ? 3 : 1);
+            var guess = DecodeAt(gray, format, places[i], i == 0 ? 3 : 1, options, scale, blur, expected, tolerance);
             if (guess is not null && (best is null || guess.Margin > best.Margin))
                 best = guess;
             if (best?.Margin >= MinMargin)
-                break;
+                return best;
+        }
+        // Un perfil antiguo no debe bloquear otra orientación o tamaño. Reintentar
+        // el mejor sitio sin restricciones, siempre dentro de la misma región.
+        if (options.Profile != null)
+        {
+            var wide = Locate(gray, format, 0, null, tolerance);
+            if (wide.Count > 0 && !places.Contains(wide[0]))
+            {
+                var guess = DecodeAt(gray, format, wide[0], 3, options, scale, blur, 0, tolerance);
+                if (guess != null && (best == null || best.Margin < guess.Margin)) best = guess;
+            }
         }
         return best;
     }
 
-    private static Guess? DecodeAt(Mat gray, DataFormat format, (double X, double Y, double Angle, double Pitch) place, int tries)
+    private static Guess? DecodeAt(Mat gray, DataFormat format, (double X, double Y, double Angle, double Pitch) place, int tries, FormatOptions options, double scale, double blur, double expected, double tolerance)
     {
         int n = format.Size;
         var (cx, cy, angle, pitch) = place;
@@ -297,7 +348,8 @@ public static class FormatDecoder
         if (box.Width < 12 || box.Height < 12)
             return null;
         float[] y;
-        using (var patch = new Mat(gray, box).Clone())
+        using (var sub = new Mat(gray, box))
+        using (var patch = sub.Clone())
             patch.GetArray(out y);
         var model = new Model(box.Width, box.Height, n, 4);
 
@@ -308,21 +360,31 @@ public static class FormatDecoder
         // barato, y desde los 3 mejores puntos distintos, Nelder-Mead + busqueda hasta
         // que uno destaque. Una sola bajada acertaba 11 de 15 fotos reales; asi, 15.
         double Cost(double[] p) => model.Cost(p, format.Expected, y);
-        var coarse = new Model(box.Width, box.Height, n, 2);
+
         double[] Start(double x, double yy, double a, double k)
         {
             double c = Math.Cos(a) * k, s = Math.Sin(a) * k;
             return new[] { x - (c - s) * n / 2, yy - (s + c) * n / 2, c, -s, s, c, 0.35 };
         }
         var grid = new List<(double Cost, double Dx, double Dy, double Da, double[] P)>();
-        for (double da = -8; da <= 8; da += 2)
-            for (double dx = -1.5; dx <= 1.5; dx += 0.5)
-                for (double dy = -1.5; dy <= 1.5; dy += 0.5)
-                    foreach (double k in new[] { 0.94, 0.97, 1, 1.03, 1.06 })
-                    {
-                        var p = Start(cx - box.X + dx, cy - box.Y + dy, angle + da * Math.PI / 180, pitch * k);
-                        grid.Add((coarse.Cost(p, format.Expected, y), dx, dy, da, p));
-                    }
+        {
+            var slices = new (double Cost, double Dx, double Dy, double Da, double[] P)[9][];
+            Parallel.For(0, 9, new ParallelOptions { MaxDegreeOfParallelism = 4 }, a =>
+            {
+                var local = new Model(box.Width, box.Height, n, 2);
+                var output = slices[a] = new (double Cost, double Dx, double Dy, double Da, double[] P)[245];
+                int cursor = 0;
+                double da = a * 2 - 8;
+                for (double dx = -1.5; dx <= 1.5; dx += 0.5)
+                    for (double dy = -1.5; dy <= 1.5; dy += 0.5)
+                        foreach (double k in new[] { 0.94, 0.97, 1.0, 1.03, 1.06 })
+                        {
+                            var p = Start(cx - box.X + dx, cy - box.Y + dy, angle + da * Math.PI / 180, pitch * k);
+                            output[cursor++] = (local.Cost(p, format.Expected, y), dx, dy, da, p);
+                        }
+            });
+            foreach (var slice in slices) grid.AddRange(slice);
+        }
         var starts = new List<(double Cost, double Dx, double Dy, double Da, double[] P)>();
         foreach (var g in grid.OrderBy(g => g.Cost))
         {
@@ -330,6 +392,14 @@ public static class FormatDecoder
                 break;
             if (starts.All(s => Math.Abs(s.Dx - g.Dx) + Math.Abs(s.Dy - g.Dy) > 0.5 || Math.Abs(s.Da - g.Da) > 2))
                 starts.Add(g);
+        }
+        // Semilla adicional para bordes anchos, sin desplazar las originales.
+        if (blur > 0.65 && starts.Count > 0)
+        {
+            var extra = starts[0];
+            extra.P = (double[])extra.P.Clone();
+            extra.P[6] = Math.Clamp(blur, 0.55, pitch);
+            starts.Add(extra);
         }
         double step = 0.03 * pitch;
         Guess? best = null;
@@ -339,15 +409,20 @@ public static class FormatDecoder
             fit = NelderMead(Cost, fit, new[] { 0.25, 0.25, step / 2, step / 2, step / 2, step / 2, 0.08 }, 400);
             if (Cost(fit) == double.MaxValue)
                 continue;
+            double measured = Math.Sqrt(fit[2] * fit[5] - fit[3] * fit[4]);
+            if (expected > 0 && Math.Abs(measured - expected) > Math.Max(.25, tolerance) * expected) continue;
             var (columns, target) = model.Design(fit, y);
-            var found = Search(format, columns, target);
+            var found = Search(format, columns, target, options);
             if (found is null || (best is not null && found.Margin <= best.Margin))
                 continue;
             var corners = new[] { (0, 0), (n, 0), (n, n), (0, n) }
                 .Select(c => new Point(box.X + fit[0] + fit[2] * c.Item1 + fit[3] * c.Item2, box.Y + fit[1] + fit[4] * c.Item1 + fit[5] * c.Item2))
                 .ToArray();
+            var second = found.Margin >= MinMargin && double.IsFinite(found.Margin)
+                ? VerifyScale(box, fit, format, found, options, scale, columns, target, model.Window(fit)) : (ScaleCheck.Disabled, null, null);
             best = new Guess(format.TextOf(found.Best), corners, found.Margin)
             {
+                Evidence = ExplainModules(format, found, fit, columns, scale, second.Item1, second.Item2, second.Item3),
                 Explain = pictures => FormatPictures.Draw(pictures, gray, box, y, model.Render, model.Window, fit, format, found),
             };
             if (found.Margin >= MinMargin)
@@ -357,7 +432,7 @@ public static class FormatDecoder
     }
 
     /// <summary>Hasta 3 sitios distintos (centro, giro, paso) donde mejor encaja la plantilla, a varios tamaños y giros.</summary>
-    private static List<(double X, double Y, double Angle, double Pitch)> Locate(Mat gray, DataFormat format)
+    private static List<(double X, double Y, double Angle, double Pitch)> Locate(Mat gray, DataFormat format, double expected, double? angleHint, double tolerance)
     {
         int n = format.Size;
         var found = new List<(double Score, (double X, double Y, double Angle, double Pitch) Place)>();
@@ -366,9 +441,11 @@ public static class FormatDecoder
             int side = (int)Math.Ceiling(n * pitch + 3 * pitch) + 4;
             if (side >= gray.Width || side >= gray.Height)
                 break;
+            if (expected > 0 && Math.Abs(pitch - expected) > tolerance * expected) continue;
             var model = new Model(side, side, n, 2);
             foreach (double angle in Angles)
             {
+                if (angleHint is double a && Math.Abs(Math.IEEERemainder(angle * 180 / Math.PI - a, 360)) > 20) continue;
                 double c = Math.Cos(angle) * pitch, s = Math.Sin(angle) * pitch;
                 double[] p = { side / 2.0 - (c - s) * n / 2, side / 2.0 - (s + c) * n / 2, c, -s, s, c, 0.5 };
                 float[] dark = model.Render(p, format.Expected);
@@ -395,7 +472,7 @@ public static class FormatDecoder
     /// Elige la opcion de cada campo (indice por campo), o null si no hay al menos
     /// dos candidatos que comparar.
     /// </summary>
-    private static Found? Search(DataFormat format, float[][] a, float[] y)
+    private static Found? Search(DataFormat format, float[][] a, float[] y, FormatOptions options)
     {
         var fields = format.Fields;
         var fit = new Fit(a, y);
@@ -417,26 +494,12 @@ public static class FormatDecoder
         {
             var field = fields[f];
             int[] modules = field.Positions.SelectMany(k => format.ModulesOf[k]).ToArray();
-            var d = new double[modules.Length];
-            var scores = new double[field.Options.Length];
-            for (int o = 0; o < scores.Length; o++)
-            {
-                double sp = spE, spy = spyE, spp = sppE;
-                for (int q = 0; q < modules.Length; q++)
-                {
-                    int j = modules[q];
-                    d[q] = ((field.Values[o][q >> 3] >> (7 - (q & 7))) & 1) - expected[j];
-                    sp += d[q] * fit.S[j];
-                    spy += d[q] * fit.C[j];
-                    spp += 2 * d[q] * ge[j];
-                }
-                for (int q = 0; q < modules.Length; q++)
-                    for (int r = 0; r < modules.Length; r++)
-                        spp += d[q] * d[r] * fit.G[modules[q] * fit.N + modules[r]];
-                scores[o] = fit.Residual(sp, spy, spp);
-            }
-            top[f] = Enumerable.Range(0, scores.Length).OrderBy(o => scores[o]).Take(perField).ToArray();
+            var scores = ScoreField(field, modules, expected, fit, ge, spE, spyE, sppE);
+            int limit = options.Adaptive && fields.Length == 3 ? (f == 1 ? 256 : 128) : perField;
+            top[f] = Enumerable.Range(0, scores.Length).OrderBy(o => scores[o]).Take(limit).ToArray();
         }
+
+        if (fields.Length == 3) return RankThree(format, fit, top, options);
 
         // Etapa 2: combinar los mejores, ahora con la correccion de errores. El campo
         // con mas opciones va en el bucle de dentro, que solo suma lo que cambia.
@@ -554,6 +617,9 @@ public static class FormatDecoder
         public readonly float[] G;
         public readonly (int K, float G)[][] Neighbors;
         private readonly double _count, _sy, _syy;
+        public double Count => _count;
+        public double SumY => _sy;
+        public double SumYY => _syy;
 
         public Fit(float[][] a, float[] y)
         {
@@ -690,12 +756,61 @@ public static class FormatDecoder
             return Blur(hr, p[6]);
         }
 
+        private float[]? workBig, workSmall;
+        private double CompactCost(double[] p, float[] darkness, float[] y)
+        {
+            // Área mínima que contiene el símbolo y el margen de desenfoque.
+            double xa = p[0], xb = p[0] + n * p[2], xc = p[0] + n * p[3], xd = p[0] + n * (p[2] + p[3]);
+            double ya = p[1], yb = p[1] + n * p[4], yc = p[1] + n * p[5], yd = p[1] + n * (p[4] + p[5]);
+            int pad = 2 + (int)Math.Ceiling(4 * Math.Abs(p[6]));
+            int x0 = Math.Max(0, (int)Math.Floor(Math.Min(Math.Min(xa, xb), Math.Min(xc, xd))) - pad);
+            int x1 = Math.Min(width, (int)Math.Ceiling(Math.Max(Math.Max(xa, xb), Math.Max(xc, xd))) + pad);
+            int y0 = Math.Max(0, (int)Math.Floor(Math.Min(Math.Min(ya, yb), Math.Min(yc, yd))) - pad);
+            int y1 = Math.Min(height, (int)Math.Ceiling(Math.Max(Math.Max(ya, yb), Math.Max(yc, yd))) + pad);
+            int w = (x1 - x0) * s, h = (y1 - y0) * s;
+            if (w < 2 || h < 2) return double.MaxValue;
+            workBig ??= new float[width * height * s * s];
+            workSmall ??= new float[width * height];
+            var (ia, ib, ic, id) = Inverse(p);
+            for (int r = 0; r < h; r++)
+            {
+                double dy = (r + y0 * s + 0.5) / s - p[1];
+                for (int c = 0; c < w; c++)
+                {
+                    double dx = (c + x0 * s + 0.5) / s - p[0];
+                    double u = ia * dx + ib * dy, v = ic * dx + id * dy;
+                    workBig[r * w + c] = u >= 0 && u < n && v >= 0 && v < n ? darkness[(int)v * n + (int)u] : 0f;
+                }
+            }
+            using var big = Mat.FromPixelData(h, w, MatType.CV_32FC1, workBig);
+            using var tiny = Mat.FromPixelData(h / s, w / s, MatType.CV_32FC1, workSmall);
+            double sigma = Math.Abs(p[6]) * s;
+            if (sigma > 0.05) Cv2.GaussianBlur(big, big, new Size(0, 0), sigma);
+            Cv2.Resize(big, tiny, new Size(w / s, h / s), 0, 0, InterpolationFlags.Area);
+            const double margin = 0.8;
+            double count = 0, sp = 0, sy = 0, spp = 0, spy = 0, syy = 0;
+            for (int r = y0; r < y1; r++)
+            {
+                double dy = r + 0.5 - p[1];
+                for (int c = x0; c < x1; c++)
+                {
+                    double dx = c + 0.5 - p[0], u = ia * dx + ib * dy, v = ic * dx + id * dy;
+                    if (!(u > -margin && u < n + margin && v > -margin && v < n + margin * 0.6)) continue;
+                    double a = workSmall[(r - y0) * (x1 - x0) + c - x0], b = y[r * width + c];
+                    count++; sp += a; sy += b; spp += a * a; spy += a * b; syy += b * b;
+                }
+            }
+            if (count < 50) return double.MaxValue;
+            double cov = spy - sp * sy / count, variance = spp - sp * sp / count;
+            if (cov >= 0 || variance <= 1e-9) return double.MaxValue;
+            return (syy - sy * sy / count - cov * cov / variance) / count;
+        }
         public double Cost(double[] p, float[] darkness, float[] y)
         {
             double pitch = Math.Sqrt(Math.Abs(p[2] * p[5] - p[3] * p[4]));
             if (p[2] * p[5] - p[3] * p[4] <= 0 || pitch < 0.4 || pitch > 4 || Math.Abs(p[6]) > 3)
                 return double.MaxValue;
-            return Residual(Render(p, darkness), y, Window(p));
+            return CompactCost(p, darkness, y);
         }
 
         /// <summary>Una columna por modulo: lo que oscurece cada pixel de la ventana si ese modulo es tinta.</summary>
@@ -705,16 +820,25 @@ public static class FormatDecoder
             bool[] window = Window(p);
             int[] keep = Enumerable.Range(0, window.Length).Where(i => window[i]).ToArray();
             var columns = new float[n * n][];
-            var hr = new float[index.Length];
-            for (int j = 0; j < columns.Length; j++)
             {
-                // ponytail: un render completo por modulo (n² x ~0.1 ms). Recortar a la caja del modulo si pesa.
-                for (int i = 0; i < index.Length; i++)
-                    hr[i] = index[i] == j ? 1f : 0f;
-                float[] full = Blur(hr, p[6]);
-                columns[j] = keep.Select(i => full[i]).ToArray();
+                int chunk = (columns.Length + 7) / 8;
+                Parallel.For(0, 8, new ParallelOptions { MaxDegreeOfParallelism = 4 }, part =>
+                {
+                    float[] high = new float[index.Length], low = new float[width * height];
+                    using var big = Mat.FromPixelData(height * s, width * s, MatType.CV_32FC1, high);
+                    using var small = Mat.FromPixelData(height, width, MatType.CV_32FC1, low);
+                    double k = Math.Abs(p[6]) * s;
+                    for (int j = part * chunk; j < Math.Min((part + 1) * chunk, columns.Length); j++)
+                    {
+                        for (int i = 0; i < high.Length; i++) high[i] = index[i] == j ? 1f : 0f;
+                        if (k > 0.05) Cv2.GaussianBlur(big, big, new Size(0, 0), k);
+                        Cv2.Resize(big, small, new Size(width, height), 0, 0, InterpolationFlags.Area);
+                        columns[j] = new float[keep.Length];
+                        for (int i = 0; i < keep.Length; i++) columns[j][i] = low[keep[i]];
+                    }
+                });
+                return (columns, keep.Select(i => y[i]).ToArray());
             }
-            return (columns, keep.Select(i => y[i]).ToArray());
         }
 
         /// <summary>Pixeles que miran el simbolo y un poco de su margen; abajo menos, porque suele haber texto impreso.</summary>
